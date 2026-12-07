@@ -62,4 +62,7 @@ dependencies {
 
     // Coroutines for Streaming I/O
     implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3'
+
+    // Unit tests (JVM)
+    testImplementation 'junit:junit:4.13.2'
 }
