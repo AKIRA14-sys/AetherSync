@@ -728,6 +728,7 @@ class TransferCoordinator(
                 return
             }
             session.status = SessionStatus.COMPLETED
+            session.destinationPath = finalPath
             onUpdate(session)
             onLanded(session)
             sendControlQuietly(

@@ -6,8 +6,6 @@ enum class SessionPhase {
     IDLE,
     /** Host side: Wi-Fi Direct group + TCP server + pairing code ready. */
     HOSTING,
-    /** Guest side: waiting for a token (QR scan or manual code). */
-    AWAITING_TOKEN,
     /** Guest side: Wi-Fi Direct peer discovery running. */
     DISCOVERING,
     /** TCP connection / secure handshake in progress. */

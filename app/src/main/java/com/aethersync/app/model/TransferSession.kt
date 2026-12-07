@@ -18,7 +18,9 @@ data class TransferSession(
     var status: SessionStatus = SessionStatus.PENDING,
     val direction: TransferDirection = TransferDirection.SEND,
     val fileId: String = sessionId,
-    val peerName: String? = null
+    val peerName: String? = null,
+    /** Final location of a received file (set once published). */
+    var destinationPath: String? = null
 ) {
     /** Whole-percent progress, 0..100. */
     val percent: Int

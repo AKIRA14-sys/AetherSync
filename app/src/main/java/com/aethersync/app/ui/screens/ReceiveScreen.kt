@@ -64,7 +64,7 @@ import com.aethersync.app.ui.components.ScreenHeader
 import com.aethersync.app.ui.theme.AccentCyan
 import com.aethersync.app.ui.theme.AccentPurple
 import com.aethersync.app.ui.theme.DangerRed
-import com.journeyapps.barcodescanner.Integrator
+import com.google.zxing.integration.android.IntentIntegrator
 import kotlinx.coroutines.delay
 import java.util.Locale
 
@@ -133,7 +133,7 @@ fun ReceiveScreen(
     val scanLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        val parsed = Integrator.parseActivityResult(result.resultCode, result.data)
+        val parsed = IntentIntegrator.parseActivityResult(result.resultCode, result.data)
         val contents = parsed?.contents
         if (contents != null) {
             val info = QRManager.parseQR(contents)
@@ -150,9 +150,8 @@ fun ReceiveScreen(
             return
         }
         val start = {
-            val intent = Integrator(activity).apply {
-                setDesiredBarcodeFormats(listOf(Integrator.QR_CODE))
-                setPrompt("Point at the host's pairing QR code")
+            val intent = IntentIntegrator(activity).apply {
+                setDesiredBarcodeFormats(IntentIntegrator.QR_CODE)
                 setBeepEnabled(false)
                 setOrientationLocked(true)
             }.createScanIntent()

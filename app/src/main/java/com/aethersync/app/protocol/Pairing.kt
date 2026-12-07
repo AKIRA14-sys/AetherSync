@@ -30,3 +30,41 @@ object Pairing {
     fun secretEquals(a: String, b: String): Boolean =
         MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
 }
+
+/**
+ * Host-side throttle on failed secure handshakes: after
+ * [maxFailures] failures inside [windowMillis] new handshakes are refused
+ * until the window slides past the oldest failure.
+ */
+class FailureThrottle(
+    private val maxFailures: Int = Pairing.MAX_HANDSHAKE_FAILURES,
+    private val windowMillis: Long = Pairing.HANDSHAKE_WINDOW_MILLIS,
+    private val now: () -> Long = System::currentTimeMillis
+) {
+    private val failureTimes = ArrayDeque<Long>()
+
+    @Synchronized
+    fun recordFailure() {
+        val t = now()
+        failureTimes.addLast(t)
+        prune(t)
+    }
+
+    @Synchronized
+    fun recordSuccess() {
+        failureTimes.clear()
+    }
+
+    /** True when a new handshake attempt may proceed. */
+    @Synchronized
+    fun allow(): Boolean {
+        prune(now())
+        return failureTimes.size < maxFailures
+    }
+
+    private fun prune(t: Long) {
+        while (failureTimes.isNotEmpty() && t - failureTimes.first() > windowMillis) {
+            failureTimes.removeFirst()
+        }
+    }
+}

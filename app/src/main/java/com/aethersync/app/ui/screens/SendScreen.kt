@@ -134,8 +134,11 @@ fun SendScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 items(selected, key = { it.uri }) { file ->
-                    SelectedFileRow(
+                    com.aethersync.app.ui.components.SwipeToSendCard(
                         file = file,
+                        canSend = isConnected,
+                        blockedHint = "CONNECT A DEVICE TO SEND",
+                        onSend = { SessionManager.sendFiles(listOf(file)) },
                         onRemove = { selected.remove(file) }
                     )
                 }
@@ -146,13 +149,19 @@ fun SendScreen(
 
         if (isConnected && selected.isNotEmpty()) {
             FuturisticButton(
-                text = "SEND ${selected.size} FILE${if (selected.size > 1) "S" else ""}",
+                text = "SEND ALL ${selected.size} FILE${if (selected.size > 1) "S" else ""}",
                 color = SuccessGreen,
                 onClick = {
                     SessionManager.sendFiles(selected.toList())
                     selected.clear()
                     onOpenSession()
                 }
+            )
+        } else if (isConnected && sessionState.transfers.isNotEmpty()) {
+            FuturisticButton(
+                text = "VIEW TRANSFERS",
+                color = AccentPurple,
+                onClick = onOpenSession
             )
         } else if (selected.isNotEmpty()) {
             Caption(
@@ -197,44 +206,6 @@ internal fun resolveFile(context: Context, uri: Uri): SelectedFile {
     }
     val mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
     return SelectedFile(uri = uri.toString(), name = name, size = size, mime = mime)
-}
-
-@Composable
-private fun SelectedFileRow(file: SelectedFile, onRemove: () -> Unit) {
-    GlassPanel(modifier = Modifier.fillMaxWidth(), cornerRadius = 16) {
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = file.name,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 15.sp,
-                    maxLines = 1
-                )
-                Spacer(modifier = Modifier.height(3.dp))
-                Text(
-                    text = "${formatSize(file.size)}  ·  ${file.mime}",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontSize = 12.sp,
-                    maxLines = 1
-                )
-            }
-            Spacer(modifier = Modifier.width(8.dp))
-            Text(
-                text = "REMOVE",
-                color = MaterialTheme.colorScheme.error,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier
-                    .background(
-                        MaterialTheme.colorScheme.error.copy(alpha = 0.12f),
-                        RoundedCornerShape(10.dp)
-                    )
-                    .clickable(onClick = onRemove)
-                    .padding(horizontal = 10.dp, vertical = 8.dp)
-            )
-        }
-    }
 }
 
 fun formatSize(bytes: Long): String = when {

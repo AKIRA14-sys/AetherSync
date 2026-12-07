@@ -103,7 +103,17 @@ fun SwipeDropApp() {
     SwipeDropTheme {
         Surface(modifier = Modifier.fillMaxSize(), color = DarkBg) {
             Box(modifier = Modifier.fillMaxSize()) {
-                NavHost(navController = navController, startDestination = "home") {
+                @OptIn(androidx.compose.animation.ExperimentalAnimationApi::class)
+                NavHost(
+                    navController = navController,
+                    startDestination = "home",
+                    enterTransition = {
+                        androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(220))
+                    },
+                    exitTransition = {
+                        androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(160))
+                    }
+                ) {
                     composable("home") {
                         HomeScreen(
                             onSend = { navController.navigate("send") },
@@ -159,6 +169,14 @@ fun SwipeDropApp() {
                             )
                             .padding(horizontal = 16.dp, vertical = 12.dp),
                         color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+
+                // Cinematic landing animation for received files (top-most).
+                sessionState.lastLandedFile?.let { landed ->
+                    com.aethersync.app.ui.components.LandingOverlay(
+                        session = landed,
+                        onDismiss = { SessionManager.clearLandedFile() }
                     )
                 }
             }

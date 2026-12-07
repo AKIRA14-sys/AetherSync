@@ -15,6 +15,7 @@ import com.aethersync.app.protocol.HandshakeRole
 import com.aethersync.app.protocol.Pairing
 import com.aethersync.app.protocol.PeerLink
 import com.aethersync.app.protocol.Protocol
+import com.aethersync.app.service.TransferForegroundService
 import com.aethersync.app.transfer.AndroidIncomingSink
 import com.aethersync.app.transfer.ContentUriSource
 import com.aethersync.app.transfer.OutgoingRequest
@@ -353,6 +354,7 @@ object SessionManager : PeerLink.Listener {
         stopDiscoveryLoop()
         connectWatchJob?.cancel()
         startExpiryWatch()
+        TransferForegroundService.start(context)
         coordinator = TransferCoordinator(
             peerName = peerName,
             sendControl = { msg -> activeLink.get()?.sendControl(msg) },
