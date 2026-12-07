@@ -55,21 +55,16 @@ jobs:
         if-no-files-found: ignore
 
     # Makes the failing Gradle output visible: as a step summary (for humans)
-    # and as a check-run annotation (retrievable via the API).
+    # and as a check-run annotation (retrievable via the checks API).
     - name: Publish failure output
       if: failure()
       shell: bash
       run: |
-        {
-          echo "## CI failure output"
-          for f in test-log.txt lint-log.txt assemble-log.txt; do
-            if [ -s "$f" ]; then
-              echo "### $f"
-              echo '```'
-              tail -n 200 "$f"
-              echo '```'
-              msg=$(python3 -c 'import sys; d=open(sys.argv[1], errors="replace").read()[-7000:]; sys.stdout.write(d.replace("%","%25").replace("\r","%0D").replace("\n","%0A"))' "$f")
-              echo "::error title=Gradle output tail ($f)::$msg"
-            fi
-          done
-        } >> "$GITHUB_STEP_SUMMARY"
+        echo "## CI failure output" >> "$GITHUB_STEP_SUMMARY"
+        for f in test-log.txt lint-log.txt assemble-log.txt; do
+          if [ -s "$f" ]; then
+            { echo "### $f"; echo '```'; tail -n 200 "$f"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            msg=$(python3 -c 'import sys; d=open(sys.argv[1], errors="replace").read()[-7000:]; sys.stdout.write(d.replace("%","%25").replace("\r","%0D").replace("\n","%0A"))' "$f")
+            echo "::error title=Gradle output tail ($f)::$msg"
+          fi
+        done
