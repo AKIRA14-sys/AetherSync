@@ -67,7 +67,7 @@ class TransferFlowTest {
         }
     }
 
-    private class TestSink(dir: File, file: OfferedFile) : IncomingSink {
+    private class TestSink(private val dir: File, file: OfferedFile) : IncomingSink {
         private val incomingDir = File(dir, "incoming").apply { mkdirs() }
         override val partFile = File(incomingDir, file.fileId + ".part")
 

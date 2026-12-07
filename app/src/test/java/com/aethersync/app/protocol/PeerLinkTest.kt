@@ -162,9 +162,10 @@ class PeerLinkTest {
         pair.clientLink.sendControl(ControlMessage("OFFER", mapOf("count" to "1")))
         val deadline = System.currentTimeMillis() + 5_000
         while (System.currentTimeMillis() < deadline) {
-            synchronized(pair.serverListener.controls) {
-                if (pair.serverListener.controls.any { it.type == "OFFER" }) break
+            val seen = synchronized(pair.serverListener.controls) {
+                pair.serverListener.controls.any { it.type == "OFFER" }
             }
+            if (seen) break
             Thread.sleep(20)
         }
         synchronized(pair.serverListener.controls) {
@@ -184,9 +185,10 @@ class PeerLinkTest {
         pair.clientLink.sendData("chunk".toByteArray())
         val deadline = System.currentTimeMillis() + 5_000
         while (System.currentTimeMillis() < deadline) {
-            synchronized(pair.serverListener.dataFrames) {
-                if (pair.serverListener.dataFrames.isNotEmpty()) break
+            val seen = synchronized(pair.serverListener.dataFrames) {
+                pair.serverListener.dataFrames.isNotEmpty()
             }
+            if (seen) break
             Thread.sleep(20)
         }
         synchronized(pair.serverListener.dataFrames) {
