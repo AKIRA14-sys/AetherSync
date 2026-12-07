@@ -64,7 +64,20 @@ jobs:
         for f in test-log.txt lint-log.txt assemble-log.txt; do
           if [ -s "$f" ]; then
             { echo "### $f"; echo '```'; tail -n 200 "$f"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-            msg=$(python3 -c 'import sys; d=open(sys.argv[1], errors="replace").read()[-7000:]; sys.stdout.write(d.replace("%","%25").replace("\r","%0D").replace("\n","%0A"))' "$f")
-            echo "::error title=Gradle output tail ($f)::$msg"
+            # 1) Kotlin/Lint error lines first — these name file:line: message.
+            errs=$(grep -E "^(e: |w: .*(error)|.*: error:)" "$f" | head -60)
+            if [ -n "$errs" ]; then
+              msg=$(printf '%s' "$errs" | python3 -c 'import sys; sys.stdout.write(sys.stdin.read().replace("%","%25").replace("\r","%0D").replace("\n","%0A"))')
+              echo "::error title=Errors in $f::$msg"
+            fi
+            # 2) The 'What went wrong' section for build-level failures.
+            wrong=$(awk '/What went wrong/{flag=1} flag{print} /^$/{if(flag && ++blanks>1) exit}' "$f" | head -40)
+            if [ -n "$wrong" ]; then
+              msg=$(printf '%s' "$wrong" | python3 -c 'import sys; sys.stdout.write(sys.stdin.read().replace("%","%25").replace("\r","%0D").replace("\n","%0A"))')
+              echo "::error title=Gradle failure ($f)::$msg"
+            elif [ -z "$errs" ]; then
+              msg=$(python3 -c 'import sys; d=open(sys.argv[1], errors="replace").read()[-5000:]; sys.stdout.write(d.replace("%","%25").replace("\r","%0D").replace("\n","%0A"))' "$f")
+              echo "::error title=Gradle output tail ($f)::$msg"
+            fi
           fi
         done
