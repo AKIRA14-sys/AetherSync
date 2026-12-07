@@ -65,6 +65,41 @@ fun SwipeDropApp() {
         SessionManager.clearError()
     }
 
+    // Mutual approval: both devices must accept before the session exists.
+    if (sessionState.phase == com.aethersync.app.model.SessionPhase.AWAITING_APPROVAL) {
+        SwipeDropTheme {
+            androidx.compose.material3.AlertDialog(
+                onDismissRequest = { SessionManager.declinePairing() },
+                title = {
+                    Text(
+                        text = "Incoming connection",
+                        color = MaterialTheme.colorScheme.onBackground,
+                        fontWeight = androidx.compose.ui.text.font.FontWeight.Bold
+                    )
+                },
+                text = {
+                    Text(
+                        text = "${sessionState.peerName ?: "A nearby device"} wants to pair with " +
+                            "${sessionState.deviceName}.\n\nAccept to allow file transfers " +
+                            "between the two devices?",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                },
+                confirmButton = {
+                    androidx.compose.material3.TextButton(
+                        onClick = { SessionManager.approvePairing() }
+                    ) { Text("ACCEPT", color = MaterialTheme.colorScheme.primary) }
+                },
+                dismissButton = {
+                    androidx.compose.material3.TextButton(
+                        onClick = { SessionManager.declinePairing() }
+                    ) { Text("DECLINE", color = MaterialTheme.colorScheme.error) }
+                },
+                containerColor = MaterialTheme.colorScheme.surface
+            )
+        }
+    }
+
     SwipeDropTheme {
         Surface(modifier = Modifier.fillMaxSize(), color = DarkBg) {
             Box(modifier = Modifier.fillMaxSize()) {

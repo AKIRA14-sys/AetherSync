@@ -24,13 +24,13 @@ jobs:
       run: chmod +x gradlew
 
     - name: Run unit tests
-      run: ./gradlew testDebugUnitTest --stacktrace
+      run: ./gradlew testDebugUnitTest --stacktrace 2>&1 | tee test-log.txt
 
     - name: Run Android lint
-      run: ./gradlew lintDebug --stacktrace
+      run: ./gradlew lintDebug --stacktrace 2>&1 | tee lint-log.txt
 
     - name: Build debug APK
-      run: ./gradlew assembleDebug --stacktrace
+      run: ./gradlew assembleDebug --stacktrace 2>&1 | tee assemble-log.txt
 
     - name: Upload APK
       uses: actions/upload-artifact@v4
@@ -48,3 +48,20 @@ jobs:
           app/build/reports/lint-results*
           app/build/test-results/
         if-no-files-found: ignore
+
+    # Publishes the failing Gradle output to the run's summary page so the
+    # error is visible even when raw log download is unavailable.
+    - name: Publish failure output
+      if: failure()
+      run: |
+        {
+          echo "## CI failure output"
+          for f in test-log.txt lint-log.txt assemble-log.txt; do
+            if [ -f "$f" ]; then
+              echo "### $f"
+              echo '```'
+              tail -n 300 "$f"
+              echo '```'
+            fi
+          done
+        } >> "$GITHUB_STEP_SUMMARY"

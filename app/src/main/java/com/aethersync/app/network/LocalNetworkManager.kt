@@ -1,62 +1,259 @@
 package com.aethersync.app.network
 
+import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pDevice
-import android.net.wifi.p2p.WifiP2pDeviceList
 import android.net.wifi.p2p.WifiP2pManager
+import android.os.Looper
+import android.util.Log
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 
-class LocalNetworkManager(private val context: Context) {
-    private val manager: WifiP2pManager = context.getSystemService(Context.WIFI_P2P_SERVICE) as WifiP2pManager
-    private val channel: WifiP2pManager.Channel? = manager.initialize(context, context.mainLooper, null)
+/** Snapshot of the current Wi-Fi Direct group connection. */
+data class P2pConnectionInfo(
+    val isConnected: Boolean,
+    val isGroupOwner: Boolean,
+    val groupOwnerAddress: InetAddress?
+)
 
-    fun discoverPeers(callback: (List<WifiP2pDevice>) -> Unit) {
+/**
+ * Wi-Fi Direct transport + TCP endpoints.
+ *
+ * Wraps [WifiP2pManager] with:
+ *  - a broadcast receiver exposing peers / connection state as StateFlows
+ *  - peer discovery, connect, group creation and teardown
+ *  - a stoppable TCP server (host role) and a TCP dial helper (guest role)
+ *
+ * All permission-gated calls are made from the UI layer after the matching
+ * runtime permission has been granted; the suppressions below document that
+ * contract.
+ */
+class LocalNetworkManager(context: Context) {
+
+    private val appContext = context.applicationContext
+    private val manager: WifiP2pManager =
+        appContext.getSystemService(Context.WIFI_P2P_SERVICE) as WifiP2pManager
+    private val channel: WifiP2pManager.Channel =
+        manager.initialize(appContext, Looper.getMainLooper(), null)
+            ?: error("Wi-Fi Direct is unavailable on this device")
+
+    private val _peers = MutableStateFlow<List<WifiP2pDevice>>(emptyList())
+    val peers: StateFlow<List<WifiP2pDevice>> = _peers.asStateFlow()
+
+    private val _connection = MutableStateFlow(
+        P2pConnectionInfo(isConnected = false, isGroupOwner = false, groupOwnerAddress = null)
+    )
+    val connection: StateFlow<P2pConnectionInfo> = _connection.asStateFlow()
+
+    private val _p2pEnabled = MutableStateFlow(false)
+    val p2pEnabled: StateFlow<Boolean> = _p2pEnabled.asStateFlow()
+
+    private val _thisDevice = MutableStateFlow<WifiP2pDevice?>(null)
+    val thisDevice: StateFlow<WifiP2pDevice?> = _thisDevice.asStateFlow()
+
+    private var receiver: BroadcastReceiver? = null
+    private var serverSocket: ServerSocket? = null
+    @Volatile private var serverWanted = false
+
+    // ------------------------------------------------------------ lifecycle
+
+    /** Registers the P2P broadcast receiver. Call from a lifecycle owner. */
+    @Synchronized
+    fun register() {
+        if (receiver != null) return
+        val filter = IntentFilter().apply {
+            addAction(WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION)
+            addAction(WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION)
+            addAction(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION)
+            addAction(WifiP2pManager.WIFI_P2P_THIS_DEVICE_CHANGED_ACTION)
+        }
+        val r = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context, intent: Intent) {
+                when (intent.action) {
+                    WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION -> {
+                        val state = intent.getIntExtra(
+                            WifiP2pManager.EXTRA_WIFI_P2P_STATE,
+                            WifiP2pManager.WIFI_P2P_STATE_DISABLED
+                        )
+                        _p2pEnabled.value = state == WifiP2pManager.WIFI_P2P_STATE_ENABLED
+                    }
+                    WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> refreshPeers()
+                    WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> refreshConnection()
+                    WifiP2pManager.WIFI_P2P_THIS_DEVICE_CHANGED_ACTION -> {
+                        @Suppress("DEPRECATION")
+                        _thisDevice.value =
+                            intent.getParcelableExtra(WifiP2pManager.EXTRA_WIFI_P2P_DEVICE)
+                    }
+                }
+            }
+        }
+        appContext.registerReceiver(r, filter)
+        receiver = r
+    }
+
+    @Synchronized
+    fun unregister() {
+        receiver?.let {
+            try {
+                appContext.unregisterReceiver(it)
+            } catch (e: IllegalArgumentException) {
+                // Already unregistered.
+            }
+        }
+        receiver = null
+        stopServer()
+    }
+
+    // ------------------------------------------------------------- discovery
+
+    @SuppressLint("MissingPermission") // enforced: UI requests NEARBY_WIFI_DEVICES/ACCESS_FINE_LOCATION first
+    fun discoverPeers(onResult: (Boolean) -> Unit) {
         manager.discoverPeers(channel, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
-                manager.requestPeers(channel) { peers ->
-                    callback(peers?.deviceList?.toList() ?: emptyList())
-                }
+                refreshPeers()
+                onResult(true)
             }
 
             override fun onFailure(reason: Int) {
-                callback(emptyList())
+                Log.w(TAG, "discoverPeers failed reason=$reason")
+                onResult(false)
             }
         })
     }
 
-    fun connectToDevice(device: WifiP2pDevice, callback: (Boolean) -> Unit) {
-        val config = WifiP2pConfig().apply {
-            deviceAddress = device.deviceAddress
+    fun stopDiscovery(onResult: ((Boolean) -> Unit)? = null) {
+        manager.stopPeerDiscovery(channel, object : WifiP2pManager.ActionListener {
+            override fun onSuccess() { onResult?.invoke(true) }
+            override fun onFailure(reason: Int) { onResult?.invoke(false) }
+        })
+    }
+
+    @SuppressLint("MissingPermission") // enforced: UI requests NEARBY_WIFI_DEVICES/ACCESS_FINE_LOCATION first
+    fun refreshPeers() {
+        manager.requestPeers(channel) { peers ->
+            _peers.value = peers?.deviceList?.toList() ?: emptyList()
         }
+    }
+
+    fun refreshConnection() {
+        manager.requestConnectionInfo(channel) { info ->
+            if (info != null && info.groupFormed) {
+                _connection.value = P2pConnectionInfo(
+                    isConnected = true,
+                    isGroupOwner = info.isGroupOwner,
+                    groupOwnerAddress = info.groupOwnerAddress
+                )
+            } else {
+                _connection.value =
+                    P2pConnectionInfo(false, isGroupOwner = false, groupOwnerAddress = null)
+                _peers.value = emptyList()
+            }
+        }
+    }
+
+    // ------------------------------------------------------- group / connect
+
+    @SuppressLint("MissingPermission") // enforced: UI requests NEARBY_WIFI_DEVICES/ACCESS_FINE_LOCATION first
+    fun connectToPeer(device: WifiP2pDevice, onResult: (Boolean) -> Unit) {
+        val config = WifiP2pConfig().apply { deviceAddress = device.deviceAddress }
         manager.connect(channel, config, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
-                callback(true)
+                onResult(true)
             }
 
             override fun onFailure(reason: Int) {
-                callback(false)
+                Log.w(TAG, "connect failed reason=$reason")
+                onResult(false)
             }
         })
     }
 
-    fun startServer(port: Int = 8888, onConnection: (Socket) -> Unit) {
-        Thread {
-            try {
-                val serverSocket = ServerSocket(port)
-                while (true) {
-                    val client = serverSocket.accept()
-                    onConnection(client)
-                }
-            } catch (e: Exception) {
-                e.printStackTrace()
+    /** Host role: creates the group (this device becomes the group owner). */
+    fun createGroup(onResult: (Boolean) -> Unit) {
+        manager.createGroup(channel, object : WifiP2pManager.ActionListener {
+            override fun onSuccess() {
+                refreshConnection()
+                onResult(true)
             }
-        }.start()
+
+            override fun onFailure(reason: Int) {
+                Log.w(TAG, "createGroup failed reason=$reason")
+                onResult(false)
+            }
+        })
     }
 
-    fun createClientConnection(ip: String, port: Int = 8888): Socket {
-        return Socket(InetAddress.getByName(ip), port)
+    fun removeGroup(onResult: ((Boolean) -> Unit)? = null) {
+        manager.removeGroup(channel, object : WifiP2pManager.ActionListener {
+            override fun onSuccess() { onResult?.invoke(true) }
+            override fun onFailure(reason: Int) { onResult?.invoke(false) }
+        })
+    }
+
+    // ---------------------------------------------------------------- sockets
+
+    /**
+     * Starts a TCP server on [port] (bound to all interfaces). Each accepted
+     * socket is handed to [onConnection] on the server thread.
+     */
+    fun startServer(port: Int, onConnection: (Socket) -> Unit, onError: (Exception) -> Unit) {
+        stopServer()
+        serverWanted = true
+        Thread({
+            try {
+                val server = java.net.ServerSocket().apply {
+                    reuseAddress = true
+                    bind(java.net.InetSocketAddress(port))
+                }
+                if (!serverWanted) {
+                    server.close()
+                    return@Thread
+                }
+                serverSocket = server
+                while (!server.isClosed) {
+                    val client = server.accept()
+                    client.tcpNoDelay = true
+                    onConnection(client)
+                }
+            } catch (e: IOException) {
+                val active = serverSocket
+                if (serverWanted && active != null && !active.isClosed) {
+                    Log.e(TAG, "server error: ${e.message}")
+                    onError(e)
+                }
+            }
+        }, "swipedrop-server").also { it.isDaemon = true }.start()
+    }
+
+    @Synchronized
+    fun stopServer() {
+        serverWanted = false
+        try {
+            serverSocket?.close()
+        } catch (e: IOException) {
+            // ignore
+        }
+        serverSocket = null
+    }
+
+    /** Blocking dial — call from a background thread. */
+    fun connectSocket(address: InetAddress, port: Int, timeoutMs: Int = 10_000): Socket {
+        return Socket(address, port).apply {
+            soTimeout = timeoutMs
+            tcpNoDelay = true
+        }
+    }
+
+    companion object {
+        private const val TAG = "SwipeDrop_Network"
     }
 }

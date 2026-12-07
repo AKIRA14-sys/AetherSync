@@ -55,8 +55,6 @@ data class SessionUiState(
     val pairingExpiresAt: Long = 0L,
     /** Peers found by Wi-Fi Direct discovery. */
     val peers: List<PeerInfo> = emptyList(),
-    /** True while a discovery sweep is running. */
-    val isDiscovering: Boolean = false,
     /** Live transfers of this session. */
     val transfers: List<TransferSession> = emptyList(),
     /** Last file that finished receiving — used to trigger the landing animation. */

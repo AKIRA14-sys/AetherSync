@@ -1,11 +1,21 @@
 package com.aethersync.app.ui.screens
 
+import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,18 +29,33 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import com.aethersync.app.model.SessionPhase
+import com.aethersync.app.protocol.Pairing
+import com.aethersync.app.qr.QRManager
 import com.aethersync.app.session.SessionManager
 import com.aethersync.app.ui.components.Caption
 import com.aethersync.app.ui.components.FuturisticButton
@@ -38,10 +63,15 @@ import com.aethersync.app.ui.components.GlassPanel
 import com.aethersync.app.ui.components.ScreenHeader
 import com.aethersync.app.ui.theme.AccentCyan
 import com.aethersync.app.ui.theme.AccentPurple
+import com.aethersync.app.ui.theme.DangerRed
+import com.journeyapps.barcodescanner.Integrator
+import kotlinx.coroutines.delay
+import java.util.Locale
 
 /**
- * Stage 1: connection screen shell. Stage 2 fills in Wi-Fi Direct discovery,
- * QR/manual pairing and mutual approval — the controls below become live then.
+ * Connect screen: host a session (pairing code + QR) or join one
+ * (scan QR / enter code, discover nearby devices, connect).
+ * Mutual approval is handled by the global dialog in App.kt.
  */
 @Composable
 fun ReceiveScreen(
@@ -49,7 +79,96 @@ fun ReceiveScreen(
     onSessionReady: () -> Unit
 ) {
     val sessionState by SessionManager.state.collectAsState()
+    val context = LocalContext.current
 
+    LaunchedEffect(sessionState.phase) {
+        if (sessionState.phase == SessionPhase.CONNECTED) onSessionReady()
+    }
+
+    // ---- runtime permission plumbing -------------------------------------
+    val discoveryPermissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
+    } else {
+        arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+    }
+
+    var pendingAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val discoveryPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val allGranted = results.isNotEmpty() && results.all { it.value }
+        if (allGranted) {
+            pendingAction?.invoke()
+        } else {
+            SessionManager.setError(
+                "Nearby-device permission is required to find SwipeDrop devices."
+            )
+        }
+        pendingAction = null
+    }
+    fun withDiscoveryPermissions(action: () -> Unit) {
+        val missing = discoveryPermissions.filter {
+            ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isEmpty()) action()
+        else {
+            pendingAction = action
+            discoveryPermissionLauncher.launch(missing.toTypedArray())
+        }
+    }
+
+    // ---- QR scanning ------------------------------------------------------
+    val activity = context.findActivity()
+    var pendingScanAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            pendingScanAction?.invoke()
+        } else {
+            SessionManager.setError("Camera permission is required to scan pairing QR codes.")
+        }
+        pendingScanAction = null
+    }
+    val scanLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val parsed = Integrator.parseActivityResult(result.resultCode, result.data)
+        val contents = parsed?.contents
+        if (contents != null) {
+            val info = QRManager.parseQR(contents)
+            if (info != null) {
+                withDiscoveryPermissions { SessionManager.beginJoin(info.code) }
+            } else {
+                SessionManager.setError("That QR code is not a SwipeDrop pairing code.")
+            }
+        }
+    }
+    fun launchScanner() {
+        if (activity == null) {
+            SessionManager.setError("Scanning is unavailable right now.")
+            return
+        }
+        val start = {
+            val intent = Integrator(activity).apply {
+                setDesiredBarcodeFormats(listOf(Integrator.QR_CODE))
+                setPrompt("Point at the host's pairing QR code")
+                setBeepEnabled(false)
+                setOrientationLocked(true)
+            }.createScanIntent()
+            scanLauncher.launch(intent)
+        }
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            start()
+        } else {
+            pendingScanAction = start
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    // ---- screen state -----------------------------------------------------
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -59,67 +178,366 @@ fun ReceiveScreen(
         ScreenHeader(title = "CONNECT", onBack = onBack)
         Spacer(modifier = Modifier.height(12.dp))
 
-        GlassPanel(modifier = Modifier.fillMaxWidth()) {
-            Column {
-                Text(
-                    text = "PAIRING",
-                    color = MaterialTheme.colorScheme.primary,
-                    fontWeight = FontWeight.Black,
-                    fontSize = 14.sp,
-                    letterSpacing = 1.5.sp
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                Caption(
-                    text = "Device discovery, QR pairing and manual pairing codes are being enabled in this build. " +
-                        "Both devices must approve the connection before any file moves.",
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Spacer(modifier = Modifier.height(16.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    FuturisticButton(
-                        text = "HOST A SESSION",
-                        color = AccentPurple,
-                        modifier = Modifier.weight(1f),
-                        enabled = false,
-                        onClick = {}
-                    )
-                    FuturisticButton(
-                        text = "JOIN A SESSION",
-                        color = AccentCyan,
-                        modifier = Modifier.weight(1f),
-                        enabled = false,
-                        onClick = {}
-                    )
+        when (sessionState.phase) {
+            SessionPhase.IDLE -> IdleChoice(
+                onHost = { withDiscoveryPermissions { SessionManager.startHost() } },
+                onJoin = { code ->
+                    withDiscoveryPermissions { SessionManager.beginJoin(code) }
+                },
+                onScan = ::launchScanner
+            )
+
+            SessionPhase.HOSTING -> HostPanel(
+                code = sessionState.pairingCode,
+                expiresAt = sessionState.pairingExpiresAt,
+                peers = sessionState.peers.size,
+                onRegenerate = { SessionManager.regeneratePairingCode() },
+                onStop = { SessionManager.stopHosting() }
+            )
+
+            SessionPhase.DISCOVERING -> JoinPanel(
+                onRefresh = { SessionManager.refreshDiscovery() },
+                onCancel = { SessionManager.cancelJoin() },
+                onConnect = { peer ->
+                    withDiscoveryPermissions { SessionManager.connectToPeer(peer) }
                 }
-            }
-        }
+            )
 
-        Spacer(modifier = Modifier.height(20.dp))
+            SessionPhase.CONNECTING -> ConnectingPanel()
 
-        GlassPanel(modifier = Modifier.fillMaxWidth()) {
-            Column(
+            SessionPhase.AWAITING_APPROVAL -> AwaitingApprovalPanel()
+
+            SessionPhase.CONNECTED -> ConnectedPanel()
+
+            SessionPhase.DISCONNECTING, SessionPhase.ERROR -> Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                RadarStage()
+                Caption(text = sessionState.error ?: "Something went wrong.")
                 Spacer(modifier = Modifier.height(12.dp))
-                Caption(
-                    text = "Searching for the pairing layer…",
-                    modifier = Modifier.fillMaxWidth()
+                FuturisticButton(
+                    text = "BACK TO START",
+                    color = AccentPurple,
+                    onClick = { SessionManager.cancelJoin() }
                 )
             }
         }
 
-        Spacer(modifier = Modifier.height(16.dp))
-        Caption(
-            text = "Current status: ${sessionState.phase.name.lowercase().replace('_', ' ')}",
-            modifier = Modifier.fillMaxWidth()
-        )
         Spacer(modifier = Modifier.height(24.dp))
     }
 }
 
-/** Pulsing radar used on the connect screen. */
+// ---------------------------------------------------------------- idle choice
+
+@Composable
+private fun IdleChoice(
+    onHost: () -> Unit,
+    onJoin: (String) -> Unit,
+    onScan: () -> Unit
+) {
+    var codeDraft by remember { mutableStateOf("") }
+    val codeValid = Pairing.isWellFormed(codeDraft)
+
+    GlassPanel(modifier = Modifier.fillMaxWidth()) {
+        Column {
+            PanelLabel("HOST A SESSION", AccentPurple)
+            Spacer(modifier = Modifier.height(8.dp))
+            Caption(
+                text = "Create a pairing code and QR. The other device scans or types it. " +
+                    "Codes are one-time and expire in 2 minutes.",
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(modifier = Modifier.height(14.dp))
+            FuturisticButton(text = "START HOSTING", color = AccentPurple, onClick = onHost)
+        }
+    }
+
+    Spacer(modifier = Modifier.height(16.dp))
+
+    GlassPanel(modifier = Modifier.fillMaxWidth()) {
+        Column {
+            PanelLabel("JOIN A SESSION", AccentCyan)
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = codeDraft,
+                    onValueChange = { input ->
+                        codeDraft = input.filter { it in '0'..'9' }.take(Pairing.CODE_LENGTH)
+                    },
+                    label = { Text("6-digit code") },
+                    singleLine = true,
+                    keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                        keyboardType = androidx.compose.ui.text.input.KeyboardType.NumberPassword
+                    ),
+                    modifier = Modifier.weight(1f),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = AccentCyan,
+                        unfocusedBorderColor = MaterialTheme.colorScheme.outline
+                    )
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Text(
+                    text = "SCAN",
+                    color = MaterialTheme.colorScheme.onSurface,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 14.sp,
+                    modifier = Modifier
+                        .background(AccentCyan.copy(alpha = 0.18f), RoundedCornerShape(14.dp))
+                        .clickable(onClick = onScan)
+                        .padding(horizontal = 16.dp, vertical = 18.dp)
+                )
+            }
+            Spacer(modifier = Modifier.height(14.dp))
+            FuturisticButton(
+                text = "FIND DEVICES",
+                color = AccentCyan,
+                enabled = codeValid,
+                onClick = { onJoin(codeDraft) }
+            )
+            if (!codeValid) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Caption(
+                    text = "Enter the host's code or scan its QR code first.",
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- host panel
+
+@Composable
+private fun HostPanel(
+    code: String?,
+    expiresAt: Long,
+    peers: Int,
+    onRegenerate: () -> Unit,
+    onStop: () -> Unit
+) {
+    // Live countdown for the code TTL.
+    val secondsLeft by produceState(initialValue = 0L, expiresAt) {
+        while (true) {
+            value = ((expiresAt - System.currentTimeMillis()) / 1000).coerceAtLeast(0)
+            delay(1000)
+        }
+    }
+    val qrBitmap = remember(code) {
+        code?.let { runCatching { QRManager.generatePairingQR(it) }.getOrNull() }
+    }
+
+    GlassPanel(modifier = Modifier.fillMaxWidth()) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
+            PanelLabel("HOSTING — WAITING FOR A DEVICE", AccentPurple)
+
+            Spacer(modifier = Modifier.height(16.dp))
+            if (code != null) {
+                Text(
+                    text = code,
+                    fontSize = 44.sp,
+                    fontWeight = FontWeight.Black,
+                    letterSpacing = 10.sp,
+                    color = MaterialTheme.colorScheme.onBackground
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Caption(
+                    text = if (secondsLeft > 0) {
+                        "expires in ${secondsLeft / 60}:${String.format(Locale.US, "%02d", secondsLeft % 60)}"
+                    } else {
+                        "code expired — generate a new one"
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+            if (qrBitmap != null) {
+                Image(
+                    bitmap = qrBitmap.asImageBitmap(),
+                    contentDescription = "Pairing QR code",
+                    modifier = Modifier
+                        .size(200.dp)
+                        .background(androidx.compose.ui.graphics.Color.White, RoundedCornerShape(12.dp))
+                        .padding(8.dp)
+                )
+            } else {
+                Caption(text = "Generating QR…", modifier = Modifier.fillMaxWidth())
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+            Caption(
+                text = "The other device scans this code (or types the number). " +
+                    "Both devices must accept the connection.",
+                modifier = Modifier.fillMaxWidth()
+            )
+            if (peers > 0) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Caption(
+                    text = "$peers device(s) nearby",
+                    modifier = Modifier.fillMaxWidth(),
+                    color = AccentCyan
+                )
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+            FuturisticButton(
+                text = "NEW CODE",
+                color = MaterialTheme.colorScheme.surface,
+                onClick = onRegenerate
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            FuturisticButton(text = "STOP HOSTING", color = DangerRed, onClick = onStop)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- join panel
+
+@Composable
+private fun JoinPanel(
+    onRefresh: () -> Unit,
+    onCancel: () -> Unit,
+    onConnect: (com.aethersync.app.model.PeerInfo) -> Unit
+) {
+    val sessionState by SessionManager.state.collectAsState()
+
+    GlassPanel(modifier = Modifier.fillMaxWidth()) {
+        Column {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                PanelLabel("NEARBY DEVICES", AccentCyan, modifier = Modifier.weight(1f))
+                Text(
+                    text = "REFRESH",
+                    color = MaterialTheme.colorScheme.onSurface,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp,
+                    modifier = Modifier
+                        .background(AccentCyan.copy(alpha = 0.15f), RoundedCornerShape(10.dp))
+                        .clickable(onClick = onRefresh)
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                )
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+
+            if (sessionState.peers.isEmpty()) {
+                RadarStage()
+                Spacer(modifier = Modifier.height(8.dp))
+                Caption(text = "Searching…", modifier = Modifier.fillMaxWidth())
+            } else {
+                Spacer(modifier = Modifier.height(4.dp))
+                Caption(
+                    text = "Searching for more… tap a device to connect.",
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+
+            sessionState.peers.forEach { peer ->
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(
+                            MaterialTheme.colorScheme.surface,
+                            RoundedCornerShape(14.dp)
+                        )
+                        .clickable { onConnect(peer) }
+                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = peer.name,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 15.sp,
+                            maxLines = 1
+                        )
+                        Text(
+                            text = peer.status,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 12.sp
+                        )
+                    }
+                    Text(
+                        text = "CONNECT",
+                        color = AccentCyan,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+            FuturisticButton(text = "CANCEL", color = DangerRed, onClick = onCancel)
+        }
+    }
+}
+
+// ------------------------------------------------------------- other states
+
+@Composable
+private fun ConnectingPanel() {
+    GlassPanel(modifier = Modifier.fillMaxWidth()) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
+            RadarStage()
+            Spacer(modifier = Modifier.height(12.dp))
+            PanelLabel("CONNECTING…", AccentCyan)
+            Spacer(modifier = Modifier.height(6.dp))
+            Caption(
+                text = "Establishing a secure link. Accept the Wi-Fi Direct invitation " +
+                    "if the other device shows one.",
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+    }
+}
+
+@Composable
+private fun AwaitingApprovalPanel() {
+    val sessionState by SessionManager.state.collectAsState()
+    GlassPanel(modifier = Modifier.fillMaxWidth()) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
+            RadarStage()
+            Spacer(modifier = Modifier.height(12.dp))
+            PanelLabel("WAITING FOR APPROVAL", AccentPurple)
+            Spacer(modifier = Modifier.height(6.dp))
+            Caption(
+                text = "Approve the connection on both devices to start the session.",
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+    }
+}
+
+@Composable
+private fun ConnectedPanel() {
+    val sessionState by SessionManager.state.collectAsState()
+    GlassPanel(modifier = Modifier.fillMaxWidth()) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
+            PanelLabel("SESSION ACTIVE", androidx.compose.ui.graphics.Color(0xFF34D399))
+            Spacer(modifier = Modifier.height(8.dp))
+            Caption(
+                text = "Connected to ${sessionState.peerName ?: "peer"} — you can send and receive files.",
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+    }
+}
+
+// ----------------------------------------------------------------- shared bits
+
+@Composable
+private fun PanelLabel(text: String, color: androidx.compose.ui.graphics.Color, modifier: Modifier = Modifier) {
+    Text(
+        text = text,
+        modifier = modifier,
+        color = color,
+        fontWeight = FontWeight.Black,
+        fontSize = 14.sp,
+        letterSpacing = 1.2.sp
+    )
+}
+
+/** Pulsing radar used while searching. */
 @Composable
 private fun RadarStage() {
     val transition = rememberInfiniteTransition(label = "radar")
@@ -131,24 +549,30 @@ private fun RadarStage() {
     )
     Box(
         modifier = Modifier
-            .height(160.dp)
+            .height(150.dp)
             .fillMaxWidth(),
         contentAlignment = Alignment.Center
     ) {
         Box(
             modifier = Modifier
-                .size(140.dp)
+                .size(130.dp)
                 .graphicsLayer {
                     scaleX = pulse
                     scaleY = pulse
                     alpha = pulse
                 }
-                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.18f), CircleShape)
+                .background(AccentCyan.copy(alpha = 0.16f), CircleShape)
         )
         Box(
             modifier = Modifier
-                .size(64.dp)
-                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.55f), CircleShape)
+                .size(60.dp)
+                .background(AccentCyan.copy(alpha = 0.5f), CircleShape)
         )
     }
+}
+
+private fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }

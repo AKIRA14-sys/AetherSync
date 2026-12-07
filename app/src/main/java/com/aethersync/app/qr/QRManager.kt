@@ -1,46 +1,65 @@
 package com.aethersync.app.qr
 
 import android.graphics.Bitmap
+import com.aethersync.app.protocol.Pairing
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.MultiFormatWriter
 import com.google.zxing.common.BitMatrix
 
+/**
+ * QR pairing codes.
+ *
+ * The QR payload carries ONLY the short-lived one-time pairing code —
+ * no IP addresses, ports, device identifiers or other network information
+ * (the TCP endpoint is discovered over Wi-Fi Direct instead).
+ */
 object QRManager {
-    fun generateConnectionQR(ip: String, port: Int, sessionId: String): Bitmap {
-        val content = "aethersync://$ip:$port/$sessionId"
-        val width = 512
-        val height = 512
-        val bitMatrix = MultiFormatWriter().encode(content, BarcodeFormat.QR_CODE, width, height)
-        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.RGB_565)
-        for (x in 0 until width) {
-            for (y in 0 until height) {
-                bitmap.setPixel(x, y, if (bitMatrix[x, y]) android.graphics.Color.BLACK else android.graphics.Color.WHITE)
+    const val SCHEME = "swipedrop"
+    const val HOST_AUTHORITY = "pair"
+
+    /** Payload encoded into the QR image, e.g. `swipedrop://pair?code=483920`. */
+    fun buildPayload(code: String): String = "$SCHEME://$HOST_AUTHORITY?code=$code"
+
+    fun generatePairingQR(code: String, size: Int = 512): Bitmap {
+        require(Pairing.isWellFormed(code)) { "invalid pairing code" }
+        val bitMatrix = MultiFormatWriter().encode(
+            buildPayload(code), BarcodeFormat.QR_CODE, size, size
+        )
+        val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.RGB_565)
+        for (x in 0 until size) {
+            for (y in 0 until size) {
+                bitmap.setPixel(
+                    x, y,
+                    if (bitMatrix[x, y]) android.graphics.Color.BLACK
+                    else android.graphics.Color.WHITE
+                )
             }
         }
         return bitmap
     }
 
-    fun parseQR(scannedText: String): ConnectionInfo? {
-        if (!scannedText.startsWith("aethersync://")) return null
-        return try {
-            val path = scannedText.removePrefix("aethersync://")
-            val data = path.split("/")
-            if (data.size < 2) return null
-            val address = data[0].split(":")
-            if (address.size < 2) return null
-            val ip = address[0]
-            val port = address[1].toIntOrNull() ?: return null
-            val sessionId = data[1]
-            if (ip.isBlank() || sessionId.isBlank()) return null
-            ConnectionInfo(
-                ip = ip,
-                port = port,
-                sessionId = sessionId
-            )
+    /**
+     * Strictly parses a scanned string. Returns null for anything that is
+     * not a well-formed SwipeDrop pairing payload.
+     */
+    fun parseQR(scannedText: String): PairingInfo? {
+        val uri = try {
+            java.net.URI(scannedText)
         } catch (e: Exception) {
-            null
+            return null
         }
+        if (!uri.scheme.equals(SCHEME, ignoreCase = true)) return null
+        if (!uri.authority.equals(HOST_AUTHORITY, ignoreCase = true)) return null
+        val query = uri.query ?: return null
+        val params = query.split('&').associate { part ->
+            val idx = part.indexOf('=')
+            if (idx > 0) part.substring(0, idx) to part.substring(idx + 1) else part to ""
+        }
+        if (params.size != 1) return null
+        val code = params["code"] ?: return null
+        if (!Pairing.isWellFormed(code)) return null
+        return PairingInfo(code = code)
     }
 
-    data class ConnectionInfo(val ip: String, val port: Int, val sessionId: String)
+    data class PairingInfo(val code: String)
 }

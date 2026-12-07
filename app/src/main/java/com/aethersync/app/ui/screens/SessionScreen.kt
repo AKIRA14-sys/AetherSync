@@ -1,5 +1,7 @@
 package com.aethersync.app.ui.screens
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -69,7 +71,23 @@ fun SessionScreen(
                             text = peer,
                             color = MaterialTheme.colorScheme.onSurface,
                             fontWeight = FontWeight.SemiBold,
-                            fontSize = 14.sp
+                            fontSize = 14.sp,
+                            modifier = Modifier.padding(end = 10.dp)
+                        )
+                    }
+                    if (connected) {
+                        Text(
+                            text = "END",
+                            color = DangerRed,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            modifier = Modifier
+                                .background(
+                                    DangerRed.copy(alpha = 0.14f),
+                                    RoundedCornerShape(10.dp)
+                                )
+                                .clickable { SessionManager.endSession() }
+                                .padding(horizontal = 12.dp, vertical = 8.dp)
                         )
                     }
                 }
