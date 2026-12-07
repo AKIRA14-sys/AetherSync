@@ -218,16 +218,18 @@ class SecureChannel private constructor(
 
             val peerKey = java.security.KeyFactory.getInstance("ECDH")
                 .generatePublic(java.security.spec.X509EncodedKeySpec(peerPublicBytes))
-            val agreement = KeyAgreement.getInstance("ECDH").apply {
+            // Android's KeyAgreement has no doFinal(Key): use doPhase + generateSecret.
+            val agreementBytes = KeyAgreement.getInstance("ECDH").run {
                 init(keyPair.private)
-                doFinal(peerKey)
-            }.generateSecret()
+                doPhase(peerKey, true)
+                generateSecret()
+            }
 
             val salt = when (role) {
                 HandshakeRole.CLIENT -> nonce + peerNonce
                 HandshakeRole.SERVER -> peerNonce + nonce
             }
-            val sessionKey = hkdfSha256(agreement, salt, INFO, 32)
+            val sessionKey = hkdfSha256(agreementBytes, salt, INFO, 32)
             socket.soTimeout = 0 // session traffic has no handshake deadline
             return SecureChannel(input, output, SecretKeySpec(sessionKey, "AES"))
         }

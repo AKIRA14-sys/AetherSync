@@ -260,19 +260,21 @@ private fun labelFor(mime: String): String = when {
     else -> "FILE"
 }
 
-private fun decodeThumbnail(path: String): android.graphics.Bitmap? = try {
-    val file = File(path)
-    if (!file.exists()) return null
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeFile(path, bounds)
-    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-    var sample = 1
-    val maxDim = max(bounds.outWidth, bounds.outHeight)
-    while (maxDim / (sample * 2) >= 256) sample *= 2
-    BitmapFactory.decodeFile(
-        path,
-        BitmapFactory.Options().apply { inSampleSize = sample }
-    )
-} catch (e: Exception) {
-    null
+private fun decodeThumbnail(path: String): android.graphics.Bitmap? {
+    return try {
+        val file = File(path)
+        if (!file.exists()) return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        val maxDim = max(bounds.outWidth, bounds.outHeight)
+        while (maxDim / (sample * 2) >= 256) sample *= 2
+        BitmapFactory.decodeFile(
+            path,
+            BitmapFactory.Options().apply { inSampleSize = sample }
+        )
+    } catch (e: Exception) {
+        null
+    }
 }

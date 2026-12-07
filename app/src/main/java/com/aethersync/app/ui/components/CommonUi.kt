@@ -113,3 +113,11 @@ fun Caption(text: String, modifier: Modifier = Modifier, color: Color = Material
         style = MaterialTheme.typography.bodyMedium
     )
 }
+
+fun formatSize(bytes: Long): String = when {
+    bytes <= 0 -> "unknown size"
+    bytes < 1024 -> "$bytes B"
+    bytes < 1024 * 1024 -> "%.1f KB".format(java.util.Locale.getDefault(), bytes / 1024.0)
+    bytes < 1024L * 1024 * 1024 -> "%.1f MB".format(java.util.Locale.getDefault(), bytes / (1024.0 * 1024))
+    else -> "%.2f GB".format(java.util.Locale.getDefault(), bytes / (1024.0 * 1024 * 1024))
+}

@@ -31,7 +31,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
@@ -125,7 +124,7 @@ fun SwipeToSendCard(
                         dragging = false
                         rawY = 0f
                     },
-                    onDrag = { change: Offset, amount: Offset ->
+                    onDrag = { change, amount ->
                         change.consume()
                         // Only upward movement accumulates.
                         rawY = (rawY + amount.y).coerceAtMost(0f)

@@ -31,6 +31,7 @@ import com.aethersync.app.ui.components.Caption
 import com.aethersync.app.ui.components.FuturisticButton
 import com.aethersync.app.ui.components.GlassPanel
 import com.aethersync.app.ui.components.ScreenHeader
+import com.aethersync.app.ui.components.formatSize
 import com.aethersync.app.ui.theme.AccentPurple
 import com.aethersync.app.ui.theme.DangerRed
 import com.aethersync.app.ui.theme.SuccessGreen

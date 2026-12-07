@@ -37,12 +37,12 @@ import com.aethersync.app.model.SelectedFile
 import com.aethersync.app.session.SessionManager
 import com.aethersync.app.ui.components.Caption
 import com.aethersync.app.ui.components.FuturisticButton
+import com.aethersync.app.ui.components.formatSize
 import com.aethersync.app.ui.components.GlassPanel
 import com.aethersync.app.ui.components.ScreenHeader
 import com.aethersync.app.ui.theme.AccentCyan
 import com.aethersync.app.ui.theme.AccentPurple
 import com.aethersync.app.ui.theme.SuccessGreen
-import java.util.Locale
 
 /**
  * Stage 1: real Android file pickers (photos/videos + any file), multi-select,
@@ -206,12 +206,4 @@ internal fun resolveFile(context: Context, uri: Uri): SelectedFile {
     }
     val mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
     return SelectedFile(uri = uri.toString(), name = name, size = size, mime = mime)
-}
-
-fun formatSize(bytes: Long): String = when {
-    bytes <= 0 -> "unknown size"
-    bytes < 1024 -> "$bytes B"
-    bytes < 1024 * 1024 -> "%.1f KB".format(Locale.getDefault(), bytes / 1024.0)
-    bytes < 1024L * 1024 * 1024 -> "%.1f MB".format(Locale.getDefault(), bytes / (1024.0 * 1024))
-    else -> "%.2f GB".format(Locale.getDefault(), bytes / (1024.0 * 1024 * 1024))
 }
