@@ -23,20 +23,26 @@ jobs:
     - name: Grant execute permission for gradlew
       run: chmod +x gradlew
 
+    # shell: bash is explicit so pipefail is active — a failing Gradle build
+    # must fail the step even when its output is piped through tee.
     - name: Run unit tests
+      shell: bash
       run: ./gradlew testDebugUnitTest --stacktrace 2>&1 | tee test-log.txt
 
     - name: Run Android lint
+      shell: bash
       run: ./gradlew lintDebug --stacktrace 2>&1 | tee lint-log.txt
 
     - name: Build debug APK
+      shell: bash
       run: ./gradlew assembleDebug --stacktrace 2>&1 | tee assemble-log.txt
 
     - name: Upload APK
       uses: actions/upload-artifact@v4
       with:
         name: swipedrop-debug-apk
-        path: app/build/outputs/apk/debug/app-debug.apk
+        path: app/build/outputs/apk/debug/*.apk
+        if-no-files-found: error
 
     - name: Upload test & lint reports
       if: always()
@@ -44,24 +50,26 @@ jobs:
       with:
         name: reports
         path: |
-          app/build/reports/tests/
-          app/build/reports/lint-results*
+          app/build/reports/
           app/build/test-results/
         if-no-files-found: ignore
 
-    # Publishes the failing Gradle output to the run's summary page so the
-    # error is visible even when raw log download is unavailable.
+    # Makes the failing Gradle output visible: as a step summary (for humans)
+    # and as a check-run annotation (retrievable via the API).
     - name: Publish failure output
       if: failure()
+      shell: bash
       run: |
         {
           echo "## CI failure output"
           for f in test-log.txt lint-log.txt assemble-log.txt; do
-            if [ -f "$f" ]; then
+            if [ -s "$f" ]; then
               echo "### $f"
               echo '```'
-              tail -n 300 "$f"
+              tail -n 200 "$f"
               echo '```'
+              msg=$(python3 -c 'import sys; d=open(sys.argv[1], errors="replace").read()[-7000:]; sys.stdout.write(d.replace("%","%25").replace("\r","%0D").replace("\n","%0A"))' "$f")
+              echo "::error title=Gradle output tail ($f)::$msg"
             fi
           done
         } >> "$GITHUB_STEP_SUMMARY"
