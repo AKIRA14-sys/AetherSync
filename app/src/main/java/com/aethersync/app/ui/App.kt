@@ -1,0 +1,132 @@
+package com.aethersync.app.ui
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.compose.foundation.background
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.rememberNavController
+import com.aethersync.app.session.SessionManager
+import com.aethersync.app.ui.screens.HomeScreen
+import com.aethersync.app.ui.screens.ReceiveScreen
+import com.aethersync.app.ui.screens.SendScreen
+import com.aethersync.app.ui.screens.SessionScreen
+import com.aethersync.app.ui.screens.SettingsScreen
+import com.aethersync.app.ui.theme.DarkBg
+import com.aethersync.app.ui.theme.SwipeDropTheme
+
+/** Navigation graph + app-level chrome (theme, error snackbar, permissions). */
+@Composable
+fun SwipeDropApp() {
+    val navController = rememberNavController()
+    val sessionState by SessionManager.state.collectAsState()
+    val snackbarHostState = remember { SnackbarHostState() }
+    val context = LocalContext.current
+
+    // One-time notification permission request (Android 13+) so transfer
+    // progress can be shown when the app is backgrounded.
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { /* granted or not — transfers still work, just without notifications */ }
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    // Surface session errors from any layer as a snackbar.
+    LaunchedEffect(sessionState.error) {
+        val message = sessionState.error ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(message)
+        SessionManager.clearError()
+    }
+
+    SwipeDropTheme {
+        Surface(modifier = Modifier.fillMaxSize(), color = DarkBg) {
+            Box(modifier = Modifier.fillMaxSize()) {
+                NavHost(navController = navController, startDestination = "home") {
+                    composable("home") {
+                        HomeScreen(
+                            onSend = { navController.navigate("send") },
+                            onReceive = { navController.navigate("receive") },
+                            onSettings = { navController.navigate("settings") }
+                        )
+                    }
+                    composable("send") {
+                        SendScreen(
+                            onBack = { navController.popBackStack() },
+                            onGoConnect = {
+                                navController.navigate("receive") {
+                                    popUpTo("home")
+                                }
+                            },
+                            onOpenSession = { navController.navigate("session") }
+                        )
+                    }
+                    composable("receive") {
+                        ReceiveScreen(
+                            onBack = { navController.popBackStack() },
+                            onSessionReady = {
+                                navController.navigate("session") {
+                                    popUpTo("home")
+                                }
+                            }
+                        )
+                    }
+                    composable("session") {
+                        SessionScreen(
+                            onBack = { navController.popBackStack() },
+                            onPickFiles = { navController.navigate("send") }
+                        )
+                    }
+                    composable("settings") {
+                        SettingsScreen(onBack = { navController.popBackStack() })
+                    }
+                }
+
+                SnackbarHost(
+                    hostState = snackbarHostState,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(16.dp)
+                ) { data ->
+                    Text(
+                        text = data.visuals.message,
+                        modifier = Modifier
+                            .padding(4.dp)
+                            .background(
+                                MaterialTheme.colorScheme.surface,
+                                MaterialTheme.shapes.medium
+                            )
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            }
+        }
+    }
+}
