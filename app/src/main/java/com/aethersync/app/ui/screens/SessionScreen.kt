@@ -189,8 +189,46 @@ private fun TransferRow(transfer: TransferSession) {
                     modifier = Modifier.fillMaxWidth()
                 )
             }
+            when (transfer.status) {
+                com.aethersync.app.model.SessionStatus.TRANSFERRING,
+                com.aethersync.app.model.SessionStatus.PENDING,
+                com.aethersync.app.model.SessionStatus.CONNECTING -> {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    TransferAction(
+                        label = "CANCEL",
+                        color = DangerRed,
+                        onClick = { SessionManager.cancelTransfer(transfer.fileId) }
+                    )
+                }
+
+                com.aethersync.app.model.SessionStatus.FAILED,
+                com.aethersync.app.model.SessionStatus.CANCELLED -> {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    TransferAction(
+                        label = "RETRY",
+                        color = AccentPurple,
+                        onClick = { SessionManager.retryTransfer(transfer.fileId) }
+                    )
+                }
+
+                else -> Unit
+            }
         }
     }
+}
+
+@Composable
+private fun TransferAction(label: String, color: androidx.compose.ui.graphics.Color, onClick: () -> Unit) {
+    Text(
+        text = label,
+        color = color,
+        fontWeight = FontWeight.Bold,
+        fontSize = 13.sp,
+        modifier = Modifier
+            .background(color.copy(alpha = 0.14f), RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 8.dp)
+    )
 }
 
 private fun statusLine(transfer: TransferSession): String {

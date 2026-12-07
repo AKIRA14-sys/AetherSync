@@ -15,6 +15,12 @@ import com.aethersync.app.protocol.HandshakeRole
 import com.aethersync.app.protocol.Pairing
 import com.aethersync.app.protocol.PeerLink
 import com.aethersync.app.protocol.Protocol
+import com.aethersync.app.transfer.AndroidIncomingSink
+import com.aethersync.app.transfer.ContentUriSource
+import com.aethersync.app.transfer.OutgoingRequest
+import com.aethersync.app.transfer.TransferCoordinator
+import android.net.Uri
+import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -65,6 +71,7 @@ object SessionManager : PeerLink.Listener {
     private var discoveryJob: Job? = null
     private var connectWatchJob: Job? = null
     private var expiryJob: Job? = null
+    @Volatile private var coordinator: TransferCoordinator? = null
 
     fun init(context: Context) {
         if (::appContext.isInitialized) return
@@ -346,20 +353,39 @@ object SessionManager : PeerLink.Listener {
         stopDiscoveryLoop()
         connectWatchJob?.cancel()
         startExpiryWatch()
+        coordinator = TransferCoordinator(
+            peerName = peerName,
+            sendControl = { msg -> activeLink.get()?.sendControl(msg) },
+            sendData = { bytes -> activeLink.get()?.sendData(bytes) },
+            openSink = { offered -> AndroidIncomingSink(context, offered) },
+            onUpdate = { session -> upsertTransfer(session) },
+            onLanded = { session ->
+                upsertTransfer(session)
+                landTransfer(session)
+            },
+            onProtocolViolation = { reason ->
+                scope.launch {
+                    setError("Connection error: $reason")
+                    endSession()
+                }
+            }
+        )
     }
 
     override fun onSessionEnded(reason: String) {
         expiryJob?.cancel()
+        coordinator?.close()
+        coordinator = null
         activeLink.set(null)
         teardownToIdle()
     }
 
     override fun onControl(message: ControlMessage) {
-        // Stage 3 attaches the transfer pipeline here.
+        coordinator?.onControl(message)
     }
 
     override fun onData(payload: ByteArray) {
-        // Stage 3 attaches the receive pipeline here.
+        coordinator?.onData(payload)
     }
 
     // ---------------------------------------------------------------- approval
@@ -423,6 +449,8 @@ object SessionManager : PeerLink.Listener {
     }
 
     private fun teardownToIdle() {
+        coordinator?.close()
+        coordinator = null
         stopDiscoveryLoop()
         connectWatchJob?.cancel()
         expiryJob?.cancel()
@@ -436,6 +464,52 @@ object SessionManager : PeerLink.Listener {
     }
 
     // --------------------------------------------------------------- transfers
+
+    /**
+     * Hands picked files to the transfer engine (Stage 3). The swipe gesture
+     * on the Send screen calls this; progress then flows back through
+     * [upsertTransfer] into the UI state.
+     */
+    fun sendFiles(files: List<com.aethersync.app.model.SelectedFile>) {
+        val active = coordinator
+        if (active == null || _state.value.phase != SessionPhase.CONNECTED) {
+            setError("Connect to a device before sending.")
+            return
+        }
+        if (files.isEmpty()) return
+        val requests = files.map { file ->
+            val uri = Uri.parse(file.uri)
+            OutgoingRequest(
+                session = TransferSession(
+                    sessionId = UUID.randomUUID().toString(),
+                    fileName = file.name,
+                    fileSize = file.size,
+                    fileType = file.mime,
+                    direction = com.aethersync.app.model.TransferDirection.SEND,
+                    fileId = UUID.randomUUID().toString(),
+                    peerName = _state.value.peerName
+                ),
+                source = ContentUriSource(context, uri, file.name, file.mime)
+            )
+        }
+        active.enqueue(requests)
+    }
+
+    fun cancelTransfer(fileId: String) {
+        coordinator?.cancel(fileId)
+    }
+
+    fun retryTransfer(fileId: String) {
+        val active = coordinator ?: run {
+            setError("No active session.")
+            return
+        }
+        val session = _state.value.transfers.find { it.fileId == fileId } ?: return
+        when (session.direction) {
+            com.aethersync.app.model.TransferDirection.SEND -> active.retry(fileId)
+            com.aethersync.app.model.TransferDirection.RECEIVE -> active.requestResume(fileId)
+        }
+    }
 
     fun upsertTransfer(session: TransferSession) {
         _state.update { s ->

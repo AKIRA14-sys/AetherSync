@@ -10,7 +10,7 @@ package com.aethersync.app.model
 data class TransferSession(
     val sessionId: String,
     val fileName: String,
-    val fileSize: Long,
+    var fileSize: Long,
     val fileType: String,
     var progress: Float = 0f,
     var speed: Double = 0.0,

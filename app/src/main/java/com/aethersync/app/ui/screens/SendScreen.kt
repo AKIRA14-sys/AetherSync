@@ -146,11 +146,11 @@ fun SendScreen(
 
         if (isConnected && selected.isNotEmpty()) {
             FuturisticButton(
-                text = "OPEN TRANSFER SCREEN",
+                text = "SEND ${selected.size} FILE${if (selected.size > 1) "S" else ""}",
                 color = SuccessGreen,
                 onClick = {
-                    // Stage 3: these URIs are handed to the transfer engine from
-                    // the session screen's swipe gesture.
+                    SessionManager.sendFiles(selected.toList())
+                    selected.clear()
                     onOpenSession()
                 }
             )
