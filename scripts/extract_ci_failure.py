@@ -40,14 +40,31 @@ def main() -> None:
     if len(errors) > 40:
         emit(f"... and {len(errors) - 40} more compile errors")
 
-    # 2. Failed unit tests (Gradle prints "Class > test FAILED")
-    failed_tests = [
-        ln.strip()
-        for ln in out.splitlines()
-        if " FAILED" in ln and (">" in ln or "failed" in ln.lower())
-    ]
-    for ln in failed_tests[:30]:
-        emit(ln)
+    # 2. Failed unit tests (Gradle prints "Class > test FAILED" followed by
+    # indented exception/stack lines) - capture name plus detail.
+    raw_lines = out.splitlines()
+    failed_blocks = []
+    i = 0
+    while i < len(raw_lines):
+        ln = raw_lines[i]
+        if ln.rstrip().endswith(" FAILED") and ">" in ln:
+            block = [ln.strip()]
+            j = i + 1
+            while j < len(raw_lines) and (
+                raw_lines[j].startswith((" ", "\t")) or not raw_lines[j].strip()
+            ):
+                if raw_lines[j].strip():
+                    block.append(raw_lines[j].strip())
+                if len(block) > 14:
+                    break
+                j += 1
+            failed_blocks.append("\n".join(block))
+            i = j
+        else:
+            i += 1
+    for block in failed_blocks[:20]:
+        emit(block)
+    failed_tests = [b.splitlines()[0] for b in failed_blocks]
 
     # 3. "What went wrong" section
     lines = out.splitlines()

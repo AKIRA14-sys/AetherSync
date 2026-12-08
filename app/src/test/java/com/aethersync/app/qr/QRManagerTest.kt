@@ -57,9 +57,12 @@ class QRManagerTest {
     fun buildPayload_containsOnlyTheCode() {
         val payload = QRManager.buildPayload("654321")
         assertEquals("swipedrop://pair?code=654321", payload)
-        // No network info in the payload.
+        // No network info in the payload: the authority must carry no
+        // host, port or IP (only the fixed "pair" marker).
         assertTrue(!payload.contains("192.168"))
-        assertTrue(!payload.contains(":"))
+        val authority = payload.substringAfter("//").substringBefore('?')
+        assertTrue(!authority.contains(":"))
+        assertTrue(!authority.contains("."))
         val parsed = QRManager.parseQR(payload)
         assertEquals("654321", parsed?.code)
     }
