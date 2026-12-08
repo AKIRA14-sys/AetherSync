@@ -2,32 +2,82 @@ name: Android CI
 
 on:
   push:
-    branches: [ "master", "main" ]
   pull_request:
-    branches: [ "master", "main" ]
 
 jobs:
   build:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v4
+      - name: Checkout code
+        uses: actions/checkout@v4
 
-    - name: set up JDK 17
-      uses: actions/setup-java@v4
-      with:
-        java-version: '17'
-        distribution: 'temurin'
-        cache: gradle
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
 
-    - name: Grant execute permission for gradlew
-      run: chmod +x gradlew
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
 
-    - name: Build with Gradle
-      run: ./gradlew assembleDebug
+      # Each Gradle step: run with pipefail so tee cannot mask failures,
+      # capture the Gradle exit code without aborting, emit ::error::
+      # annotations from the committed extractor, then fail the step.
+      - name: Run unit tests
+        shell: bash
+        run: |
+          set -o pipefail
+          set +e
+          ./gradlew testDebugUnitTest --stacktrace | tee test-log.txt
+          STATUS=$?
+          set -e
+          if [ "$STATUS" -ne 0 ]; then
+            python3 scripts/extract_ci_failure.py test-log.txt
+          fi
+          exit $STATUS
 
-    - name: Upload APK
-      uses: actions/upload-artifact@v4
-      with:
-        name: aethersync-debug
-        path: app/build/outputs/apk/debug/app-debug.apk
+      - name: Run Android lint
+        shell: bash
+        run: |
+          set -o pipefail
+          set +e
+          ./gradlew lintDebug --stacktrace | tee lint-log.txt
+          STATUS=$?
+          set -e
+          if [ "$STATUS" -ne 0 ]; then
+            python3 scripts/extract_ci_failure.py lint-log.txt
+          fi
+          exit $STATUS
+
+      - name: Build debug APK
+        shell: bash
+        run: |
+          set -o pipefail
+          set +e
+          ./gradlew assembleDebug --stacktrace | tee build-log.txt
+          STATUS=$?
+          set -e
+          if [ "$STATUS" -ne 0 ]; then
+            python3 scripts/extract_ci_failure.py build-log.txt
+          fi
+          exit $STATUS
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: swipedrop-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      - name: Upload test & lint reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reports
+          path: |
+            app/build/reports/
+            app/build/test-results/
+            *-log.txt
+          if-no-files-found: ignore

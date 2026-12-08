@@ -41,6 +41,16 @@ android {
             excludes += '/META-INF/{AL2.0,LGPL2.1}'
         }
     }
+    testOptions {
+        unitTests.all {
+            testLogging {
+                events 'failed'
+                exceptionFormat 'full'
+                showCauses true
+                showStackTraces true
+            }
+        }
+    }
 }
 
 dependencies {
@@ -62,4 +72,7 @@ dependencies {
 
     // Coroutines for Streaming I/O
     implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3'
+
+    // Unit tests (JVM)
+    testImplementation 'junit:junit:4.13.2'
 }
