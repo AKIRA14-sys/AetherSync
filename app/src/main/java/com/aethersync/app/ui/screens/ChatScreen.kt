@@ -74,6 +74,7 @@ import com.aethersync.app.chat.ChatManager
 import com.aethersync.app.chat.ChatMessage
 import com.aethersync.app.chat.ChatTick
 import com.aethersync.app.chat.ChatUiState
+import com.aethersync.app.chat.RpsGame
 import com.aethersync.app.model.SessionPhase
 import com.aethersync.app.session.SessionManager
 import com.aethersync.app.ui.components.Caption
@@ -253,7 +254,8 @@ fun ChatScreen(onBack: () -> Unit) {
             GameView(
                 modifier = Modifier.weight(1f),
                 chat = chat,
-                connected = connected
+                connected = connected,
+                onPickGame = { ChatManager.setGameKind(it) }
             )
         }
     }
@@ -788,75 +790,364 @@ private fun TickLabel(tick: ChatTick, onRetry: () -> Unit) {
 // ----------------------------------------------------------------- game view
 
 @Composable
-private fun GameView(modifier: Modifier, chat: ChatUiState, connected: Boolean) {
+private fun GameView(
+    modifier: Modifier,
+    chat: ChatUiState,
+    connected: Boolean,
+    onPickGame: (String) -> Unit
+) {
     Column(modifier = modifier.fillMaxWidth()) {
-        // Scoreboard (session-scoped — resets with the session).
+        // Stage 9: game picker — switches on BOTH phones.
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            ScoreChip(label = "X WINS", value = chat.xWins, color = AccentPurple, modifier = Modifier.weight(1f))
-            ScoreChip(label = "DRAWS", value = chat.draws, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
-            ScoreChip(label = "O WINS", value = chat.oWins, color = AccentCyan, modifier = Modifier.weight(1f))
+            SegButton(
+                text = "⭕ TTT",
+                selected = chat.gameKind == "ttt",
+                modifier = Modifier.weight(1f)
+            ) { onPickGame("ttt") }
+            SegButton(
+                text = "🔴 CONNECT 4",
+                selected = chat.gameKind == "c4",
+                modifier = Modifier.weight(1f)
+            ) { onPickGame("c4") }
+            SegButton(
+                text = "✊ RPS",
+                selected = chat.gameKind == "rps",
+                modifier = Modifier.weight(1f)
+            ) { onPickGame("rps") }
         }
 
-        Spacer(modifier = Modifier.height(14.dp))
+        Spacer(modifier = Modifier.height(12.dp))
 
-        val status = when {
-            !connected -> "CONNECT TO PLAY"
-            chat.gameOver && chat.winner == null -> "DRAW! 🤝"
-            chat.gameOver && chat.winner == chat.myMark -> "YOU WIN! 🎉"
-            chat.gameOver -> "${(chat.peerName ?: "THEY").uppercase()} WINS"
-            chat.turn == chat.myMark -> "YOUR TURN — you are ${chat.myMark}"
-            else -> "THEIR TURN…"
+        when (chat.gameKind) {
+            "c4" -> C4View(chat = chat, connected = connected)
+            "rps" -> RpsView(chat = chat, connected = connected)
+            else -> TttView(chat = chat, connected = connected)
         }
-        Caption(
-            text = status,
-            color = when {
-                !connected -> DangerRed
-                chat.gameOver && chat.winner == chat.myMark -> SuccessGreen
-                chat.turn == chat.myMark && connected -> AccentCyan
-                else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+}
+
+@Composable
+private fun TttView(chat: ChatUiState, connected: Boolean) {
+    // Scoreboard (session-scoped — resets with the session).
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        ScoreChip(label = "X WINS", value = chat.xWins, color = AccentPurple, modifier = Modifier.weight(1f))
+        ScoreChip(label = "DRAWS", value = chat.draws, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+        ScoreChip(label = "O WINS", value = chat.oWins, color = AccentCyan, modifier = Modifier.weight(1f))
+    }
+
+    Spacer(modifier = Modifier.height(14.dp))
+
+    val status = when {
+        !connected -> "CONNECT TO PLAY"
+        chat.gameOver && chat.winner == null -> "DRAW! 🤝"
+        chat.gameOver && chat.winner == chat.myMark -> "YOU WIN! 🎉"
+        chat.gameOver -> "${(chat.peerName ?: "THEY").uppercase()} WINS"
+        chat.turn == chat.myMark -> "YOUR TURN — you are ${chat.myMark}"
+        else -> "THEIR TURN…"
+    }
+    Caption(
+        text = status,
+        color = when {
+            !connected -> DangerRed
+            chat.gameOver && chat.winner == chat.myMark -> SuccessGreen
+            chat.turn == chat.myMark && connected -> AccentCyan
+            else -> MaterialTheme.colorScheme.onSurfaceVariant
+        }
+    )
+
+    Spacer(modifier = Modifier.height(14.dp))
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        for (row in 0..2) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                for (col in 0..2) {
+                    val idx = row * 3 + col
+                    BoardCell(
+                        mark = chat.board.getOrElse(idx) { '_' },
+                        highlight = chat.winningLine?.contains(idx) == true,
+                        enabled = connected && !chat.gameOver && chat.turn == chat.myMark,
+                        modifier = Modifier.weight(1f),
+                        onClick = { ChatManager.playMyMove(idx) }
+                    )
+                }
             }
-        )
+        }
+    }
 
-        Spacer(modifier = Modifier.height(14.dp))
+    Spacer(modifier = Modifier.height(16.dp))
 
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            for (row in 0..2) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    for (col in 0..2) {
-                        val idx = row * 3 + col
-                        BoardCell(
-                            mark = chat.board.getOrElse(idx) { '_' },
-                            highlight = chat.winningLine?.contains(idx) == true,
-                            enabled = connected && !chat.gameOver && chat.turn == chat.myMark,
-                            modifier = Modifier.weight(1f),
-                            onClick = { ChatManager.playMyMove(idx) }
-                        )
+    FuturisticButton(
+        text = if (chat.gameOver) "PLAY AGAIN" else "RESTART GAME",
+        color = AccentPurple,
+        enabled = connected,
+        onClick = { ChatManager.resetGame() }
+    )
+
+    Spacer(modifier = Modifier.height(8.dp))
+    Caption(
+        text = "Host is X and moves first · every move syncs live between both phones."
+    )
+}
+
+// ------------------------------------------------------- stage 9: connect 4
+
+@Composable
+private fun C4View(chat: ChatUiState, connected: Boolean) {
+    val myIsHost = chat.myMark == 'X'
+    val myWins = if (myIsHost) chat.c4HostWins else chat.c4GuestWins
+    val theirWins = if (myIsHost) chat.c4GuestWins else chat.c4HostWins
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        ScoreChip(label = "YOU", value = myWins, color = AccentPurple, modifier = Modifier.weight(1f))
+        ScoreChip(label = "DRAWS", value = chat.c4Draws, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+        ScoreChip(label = "THEM", value = theirWins, color = AccentCyan, modifier = Modifier.weight(1f))
+    }
+
+    Spacer(modifier = Modifier.height(12.dp))
+
+    val status = when {
+        !connected -> "CONNECT TO PLAY"
+        chat.c4Over && chat.c4Winner == null -> "DRAW! 🤝"
+        chat.c4Over && (chat.c4Winner == chat.myMark) -> "FOUR IN A ROW — YOU WIN! 🎉"
+        chat.c4Over -> "${(chat.peerName ?: "THEY").uppercase()} WINS"
+        chat.c4Turn == chat.myMark -> "YOUR TURN — tap a column to drop"
+        else -> "THEIR TURN…"
+    }
+    Caption(
+        text = status,
+        color = when {
+            !connected -> DangerRed
+            chat.c4Over && chat.c4Winner == chat.myMark -> SuccessGreen
+            chat.c4Turn == chat.myMark && connected -> AccentCyan
+            else -> MaterialTheme.colorScheme.onSurfaceVariant
+        }
+    )
+
+    Spacer(modifier = Modifier.height(12.dp))
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        for (row in 0 until 6) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                for (col in 0 until 7) {
+                    val idx = row * 7 + col
+                    val mark = chat.c4.getOrElse(idx) { '_' }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .aspectRatio(1f)
+                            .background(
+                                when {
+                                    chat.c4Line?.contains(idx) == true ->
+                                        SuccessGreen.copy(alpha = 0.35f)
+                                    mark == 'X' -> AccentPurple
+                                    mark == 'O' -> AccentCyan
+                                    else -> GlassWhite
+                                },
+                                RoundedCornerShape(50)
+                            )
+                            .let { m ->
+                                val canDrop = connected && !chat.c4Over &&
+                                    chat.c4Turn == chat.myMark
+                                if (canDrop) m.clickable { ChatManager.dropC4(col) } else m
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (mark != '_') {
+                            Text(
+                                text = mark.toString(),
+                                color = Color.White,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Black
+                            )
+                        }
                     }
                 }
             }
         }
+    }
 
-        Spacer(modifier = Modifier.height(16.dp))
+    Spacer(modifier = Modifier.height(14.dp))
 
+    FuturisticButton(
+        text = if (chat.c4Over) "PLAY AGAIN" else "RESTART",
+        color = AccentPurple,
+        enabled = connected,
+        onClick = { ChatManager.resetC4() }
+    )
+
+    Spacer(modifier = Modifier.height(8.dp))
+    Caption(text = "Tap anywhere in a column — gravity drops your disc. Four in a row wins.")
+}
+
+// ------------------------------------------------------- stage 9: RPS
+
+@Composable
+private fun RpsView(chat: ChatUiState, connected: Boolean) {
+    val myIsHost = chat.myMark == 'X'
+    val myWins = if (myIsHost) chat.rpsHostWins else chat.rpsGuestWins
+    val theirWins = if (myIsHost) chat.rpsGuestWins else chat.rpsHostWins
+    val myPick = if (myIsHost) chat.rpsHostPick else chat.rpsGuestPick
+    val theirPick = if (myIsHost) chat.rpsGuestPick else chat.rpsHostPick
+    val revealed = chat.rpsResult != null
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        ScoreChip(label = "YOU", value = myWins, color = AccentPurple, modifier = Modifier.weight(1f))
+        ScoreChip(label = "ROUND", value = chat.rpsRound, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+        ScoreChip(label = "THEM", value = theirWins, color = AccentCyan, modifier = Modifier.weight(1f))
+    }
+
+    Spacer(modifier = Modifier.height(12.dp))
+
+    val status = when {
+        !connected -> "CONNECT TO PLAY"
+        chat.rpsMatchOver && myWins > theirWins -> "MATCH OVER — YOU WIN! 🏆"
+        chat.rpsMatchOver -> "MATCH OVER — THEY WIN"
+        revealed && chat.rpsResult == 'D' -> "ROUND ${chat.rpsRound}: DRAW!"
+        revealed && (chat.rpsResult == 'H') == myIsHost -> "ROUND ${chat.rpsRound}: YOU WIN! 🎉"
+        revealed -> "ROUND ${chat.rpsRound}: THEY WIN"
+        myPick != null -> "LOCKED IN — WAITING FOR THEM…"
+        else -> "PICK ONE — NO TAKE-BACKS!"
+    }
+    Caption(
+        text = status,
+        color = when {
+            !connected -> DangerRed
+            chat.rpsMatchOver -> if (myWins > theirWins) SuccessGreen else DangerRed
+            revealed && (chat.rpsResult == 'H') == myIsHost -> SuccessGreen
+            revealed -> DangerRed
+            myPick != null -> AccentCyan
+            else -> MaterialTheme.colorScheme.onSurfaceVariant
+        }
+    )
+
+    Spacer(modifier = Modifier.height(12.dp))
+
+    // Reveal area: own pick shows instantly, theirs only after both lock.
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        RpsFace(
+            label = "YOU",
+            emoji = if (myPick != null) RpsGame.label(myPick) else "…",
+            color = AccentPurple,
+            modifier = Modifier.weight(1f)
+        )
+        Text(
+            text = "VS",
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            fontWeight = FontWeight.Black,
+            fontSize = 16.sp,
+            modifier = Modifier.align(Alignment.CenterVertically)
+        )
+        RpsFace(
+            label = "THEM",
+            emoji = when {
+                revealed -> RpsGame.label(theirPick)
+                theirPick != null -> "🔒"
+                else -> "…"
+            },
+            color = AccentCyan,
+            modifier = Modifier.weight(1f)
+        )
+    }
+
+    Spacer(modifier = Modifier.height(14.dp))
+
+    if (chat.rpsMatchOver) {
         FuturisticButton(
-            text = if (chat.gameOver) "PLAY AGAIN" else "RESTART GAME",
+            text = "NEW MATCH",
             color = AccentPurple,
             enabled = connected,
-            onClick = { ChatManager.resetGame() }
+            onClick = { ChatManager.rpsReset() }
         )
+    } else if (revealed) {
+        FuturisticButton(
+            text = "NEXT ROUND",
+            color = AccentCyan,
+            enabled = connected,
+            onClick = { ChatManager.rpsNext() }
+        )
+    } else {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            RpsPickButton(emoji = "🪨", enabled = connected && myPick == null, modifier = Modifier.weight(1f)) { ChatManager.rpsPick('R') }
+            RpsPickButton(emoji = "📄", enabled = connected && myPick == null, modifier = Modifier.weight(1f)) { ChatManager.rpsPick('P') }
+            RpsPickButton(emoji = "✂️", enabled = connected && myPick == null, modifier = Modifier.weight(1f)) { ChatManager.rpsPick('S') }
+        }
+    }
 
-        Spacer(modifier = Modifier.height(8.dp))
-        Caption(
-            text = "Host is X and moves first · every move syncs live between both phones."
+    Spacer(modifier = Modifier.height(8.dp))
+    Caption(text = "Best of three — first to 2 round wins. Both picks lock before either is shown.")
+}
+
+@Composable
+private fun RpsFace(label: String, emoji: String, color: Color, modifier: Modifier = Modifier) {
+    Column(
+        modifier = modifier
+            .background(GlassWhite, RoundedCornerShape(16.dp))
+            .padding(vertical = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(text = emoji, fontSize = 44.sp)
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = label,
+            color = color,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Black,
+            letterSpacing = 1.sp
+        )
+    }
+}
+
+@Composable
+private fun RpsPickButton(
+    emoji: String,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = modifier
+            .background(
+                if (enabled) AccentPurple.copy(alpha = 0.2f) else GlassWhite,
+                RoundedCornerShape(16.dp)
+            )
+            .let { if (enabled) it.clickable { onClick() } else it }
+            .padding(vertical = 18.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = emoji,
+            fontSize = 40.sp,
+            modifier = Modifier.graphicsLayer { alpha = if (enabled) 1f else 0.45f }
         )
     }
 }

@@ -47,7 +47,27 @@ data class ChatUiState(
     val xWins: Int = 0,
     val oWins: Int = 0,
     val draws: Int = 0,
-    val myMark: Char = 'X'
+    val myMark: Char = 'X',
+    /** Stage 9: which game the picker shows — "ttt", "c4" or "rps". */
+    val gameKind: String = "ttt",
+    // ---- Connect Four (42 cells, row 0 = top) ----
+    val c4: List<Char> = List(ConnectFour.ROWS * ConnectFour.COLS) { ConnectFour.EMPTY },
+    val c4Turn: Char? = 'X',
+    val c4Over: Boolean = false,
+    val c4Winner: Char? = null,
+    val c4Line: List<Int>? = null,
+    val c4HostWins: Int = 0,
+    val c4GuestWins: Int = 0,
+    val c4Draws: Int = 0,
+    // ---- Rock-Paper-Scissors (best of 3) ----
+    val rpsRound: Int = 1,
+    val rpsHostWins: Int = 0,
+    val rpsGuestWins: Int = 0,
+    val rpsHostPick: Char? = null,
+    val rpsGuestPick: Char? = null,
+    val rpsMatchOver: Boolean = false,
+    /** 'H' / 'G' / 'D' once both picks are in, else null. */
+    val rpsResult: Char? = null
 )
 
 /**
@@ -65,6 +85,7 @@ data class ChatUiState(
 object ChatManager {
 
     const val MAX_TEXT = 2000
+    val GAME_KINDS = setOf("ttt", "c4", "rps")
     /** Stage 8 sketch limits: PNG chunks ride the 16 KiB control line
      *  (the codec base64s once, we base64 the chunk once → 8 KiB raw). */
     const val IMG_CHUNK = 8 * 1024
@@ -78,6 +99,8 @@ object ChatManager {
     // sends — volatile/concurrent structures keep that honest.
     @Volatile private var sendPipe: ((ControlMessage) -> Boolean)? = null
     private var game: TicTacToeGame? = null
+    private var c4Game: ConnectFour? = null
+    private var rpsGame: RpsGame? = null
     private val gameLock = Any()
     private val seenSent: MutableSet<String> =
         java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
@@ -101,6 +124,8 @@ object ChatManager {
         this.onIncoming = onIncoming
         synchronized(gameLock) {
             game = TicTacToeGame(hostIsX = isHost)
+            c4Game = ConnectFour()
+            rpsGame = RpsGame()
         }
         synchronized(imgLock) {
             imgParts.clear()
@@ -122,7 +147,11 @@ object ChatManager {
     fun detach() {
         sendPipe = null
         onIncoming = null
-        synchronized(gameLock) { game = null }
+        synchronized(gameLock) {
+            game = null
+            c4Game = null
+            rpsGame = null
+        }
         synchronized(imgLock) {
             imgParts.clear()
             imgTotals.clear()
@@ -306,6 +335,85 @@ object ChatManager {
         emit(ControlMessage("GAME_RESET"))
     }
 
+    // ----------------------------------------------------- stage 9: picker
+
+    /** Switch the visible game on both phones. */
+    fun setGameKind(kind: String) {
+        if (kind !in GAME_KINDS) return
+        if (!_state.value.connected) return
+        if (_state.value.gameKind == kind) return
+        _state.update { it.copy(gameKind = kind) }
+        emit(ControlMessage("GAME_KIND", mapOf("k" to kind)))
+    }
+
+    // --------------------------------------------------- stage 9: connect4
+
+    fun dropC4(col: Int): Boolean {
+        var applied = false
+        synchronized(gameLock) {
+            val g = c4Game ?: return false
+            if (!_state.value.connected) return false
+            if (g.drop(col, byHost = _state.value.isHost)) {
+                pushC4Locked(g)
+                applied = true
+            }
+        }
+        if (applied) emit(ControlMessage("C4_DROP", mapOf("col" to col.toString())))
+        return applied
+    }
+
+    fun resetC4() {
+        synchronized(gameLock) {
+            val g = c4Game ?: return
+            g.reset()
+            pushC4Locked(g)
+        }
+        emit(ControlMessage("C4_RESET"))
+    }
+
+    // --------------------------------------------------------- stage 9: rps
+
+    fun rpsPick(choice: Char): Boolean {
+        var applied = false
+        synchronized(gameLock) {
+            val g = rpsGame ?: return false
+            if (!_state.value.connected) return false
+            if (g.pick(choice, byHost = _state.value.isHost)) {
+                pushRpsLocked(g)
+                applied = true
+            }
+        }
+        if (applied) {
+            emit(
+                ControlMessage(
+                    "RPS_PICK",
+                    mapOf("r" to rpsRoundNow().toString(), "c" to choice.toString())
+                )
+            )
+        }
+        return applied
+    }
+
+    fun rpsNext() {
+        synchronized(gameLock) {
+            val g = rpsGame ?: return
+            if (!g.nextRound()) return
+            pushRpsLocked(g)
+        }
+        emit(ControlMessage("RPS_NEXT"))
+    }
+
+    fun rpsReset() {
+        synchronized(gameLock) {
+            val g = rpsGame ?: return
+            g.reset()
+            pushRpsLocked(g)
+        }
+        emit(ControlMessage("RPS_RESET"))
+    }
+
+    private fun rpsRoundNow(): Int = _state.value.rpsRound
+
     // ------------------------------------------------------------ inbound
 
     /** Returns true when the message was a chat/game type (consumed). */
@@ -415,6 +523,63 @@ object ChatManager {
                 return true
             }
 
+            "GAME_KIND" -> {
+                val k = message.field("k") ?: return true
+                if (k in GAME_KINDS) {
+                    _state.update { it.copy(gameKind = k) }
+                }
+                return true
+            }
+
+            "C4_DROP" -> {
+                val col = message.intField("col")
+                synchronized(gameLock) {
+                    val g = c4Game ?: return true
+                    if (col != null && g.drop(col, byHost = !_state.value.isHost)) {
+                        pushC4Locked(g)
+                    }
+                }
+                return true
+            }
+
+            "C4_RESET" -> {
+                synchronized(gameLock) {
+                    val g = c4Game ?: return true
+                    g.reset()
+                    pushC4Locked(g)
+                }
+                return true
+            }
+
+            "RPS_PICK" -> {
+                val r = message.intField("r")
+                val c = message.field("c")?.firstOrNull()
+                synchronized(gameLock) {
+                    val g = rpsGame ?: return true
+                    // Stale pick from an already-finished round: ignore.
+                    if (r != g.round || c == null) return true
+                    if (g.pick(c, byHost = !_state.value.isHost)) pushRpsLocked(g)
+                }
+                return true
+            }
+
+            "RPS_NEXT" -> {
+                synchronized(gameLock) {
+                    val g = rpsGame ?: return true
+                    if (g.nextRound()) pushRpsLocked(g)
+                }
+                return true
+            }
+
+            "RPS_RESET" -> {
+                synchronized(gameLock) {
+                    val g = rpsGame ?: return true
+                    g.reset()
+                    pushRpsLocked(g)
+                }
+                return true
+            }
+
             "GAME_MOVE" -> {
                 val n = message.intField("n")
                 synchronized(gameLock) {
@@ -476,6 +641,35 @@ object ChatManager {
                 oWins = g.oWins,
                 draws = g.draws,
                 myMark = g.myMark
+            )
+        }
+    }
+
+    private fun pushC4Locked(g: ConnectFour) {
+        _state.update {
+            it.copy(
+                c4 = g.cells.toList(),
+                c4Turn = g.turn,
+                c4Over = g.isOver,
+                c4Winner = g.winner(),
+                c4Line = g.winningLine()?.toList(),
+                c4HostWins = g.hostWins,
+                c4GuestWins = g.guestWins,
+                c4Draws = g.draws
+            )
+        }
+    }
+
+    private fun pushRpsLocked(g: RpsGame) {
+        _state.update {
+            it.copy(
+                rpsRound = g.round,
+                rpsHostWins = g.hostWins,
+                rpsGuestWins = g.guestWins,
+                rpsHostPick = g.hostPick,
+                rpsGuestPick = g.guestPick,
+                rpsMatchOver = g.matchOver,
+                rpsResult = g.roundResult()
             )
         }
     }
