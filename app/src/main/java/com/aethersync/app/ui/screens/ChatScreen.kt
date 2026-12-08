@@ -1592,7 +1592,7 @@ private fun DuelView(chat: ChatUiState, connected: Boolean, now: Long) {
         }
 
         "done" -> {
-            val iWon = (chat.duelResult == "host") == (chat.myMark == "X")
+            val iWon = (chat.duelResult == "host") == (chat.myMark == 'X')
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1789,7 +1789,7 @@ private fun HmView(chat: ChatUiState, connected: Boolean) {
                         }
                     }
                     // Pad the last row so weights stay even.
-                    repeat(7 - rowLetters.size) {
+                    repeat(7 - rowLetters.length) {
                         Spacer(modifier = Modifier.weight(1f))
                     }
                 }
