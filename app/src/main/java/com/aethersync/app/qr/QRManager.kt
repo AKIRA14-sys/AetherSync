@@ -69,7 +69,9 @@ object QRManager {
         }
         if (!uri.scheme.equals(SCHEME, ignoreCase = true)) return null
         if (!uri.authority.equals(HOST_AUTHORITY, ignoreCase = true)) return null
-        val query = uri.query ?: return null
+        // RAW query: getQuery() would decode %26 etc. into literal '&' and
+        // corrupt the parameter split for credentials with special chars.
+        val query = uri.rawQuery ?: return null
         val params = query.split('&').associate { part ->
             val idx = part.indexOf('=')
             if (idx > 0) part.substring(0, idx) to part.substring(idx + 1) else part to ""
