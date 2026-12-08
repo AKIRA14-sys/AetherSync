@@ -23,6 +23,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aethersync.app.ui.components.FuturisticButton
 import com.aethersync.app.ui.theme.AccentCyan
+import com.aethersync.app.ui.theme.AccentPink
 import com.aethersync.app.ui.theme.AccentPurple
 import com.aethersync.app.ui.theme.TextSecondary
 
@@ -30,6 +31,7 @@ import com.aethersync.app.ui.theme.TextSecondary
 fun HomeScreen(
     onSend: () -> Unit,
     onReceive: () -> Unit,
+    onChat: () -> Unit,
     onSettings: () -> Unit
 ) {
     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -81,6 +83,8 @@ fun HomeScreen(
             FuturisticButton(text = "SEND FILES", color = AccentPurple, onClick = onSend)
             Spacer(modifier = Modifier.height(18.dp))
             FuturisticButton(text = "CONNECT & RECEIVE", color = AccentCyan, onClick = onReceive)
+            Spacer(modifier = Modifier.height(18.dp))
+            FuturisticButton(text = "CHAT WITH FRIEND", color = AccentPink, onClick = onChat)
             Spacer(modifier = Modifier.height(18.dp))
             FuturisticButton(
                 text = "SETTINGS",

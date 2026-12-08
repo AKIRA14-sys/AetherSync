@@ -43,7 +43,8 @@ import com.aethersync.app.ui.theme.SuccessGreen
 @Composable
 fun SessionScreen(
     onBack: () -> Unit,
-    onPickFiles: () -> Unit
+    onPickFiles: () -> Unit,
+    onChat: () -> Unit
 ) {
     val sessionState by SessionManager.state.collectAsState()
     val connected = sessionState.phase == SessionPhase.CONNECTED
@@ -132,6 +133,13 @@ fun SessionScreen(
             }
         }
 
+        Spacer(modifier = Modifier.height(12.dp))
+        FuturisticButton(
+            text = if (connected) "OPEN CHAT" else "CONNECT TO CHAT",
+            color = com.aethersync.app.ui.theme.AccentPink,
+            enabled = connected,
+            onClick = onChat
+        )
         Spacer(modifier = Modifier.height(12.dp))
     }
 }
