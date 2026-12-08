@@ -86,6 +86,7 @@ object SessionManager : PeerLink.Listener {
     /** Network we joined silently (guest, QR path) — removed on teardown. */
     @Volatile private var joinedSsid: String? = null
     @Volatile private var joinedNetworkId: Int? = null
+    @Volatile private var joinedSuggestion: WifiNetworkSuggestion? = null
 
     private val wifiManager: WifiManager
         get() = context.getSystemService(Context.WIFI_SERVICE) as WifiManager
@@ -325,16 +326,24 @@ object SessionManager : PeerLink.Listener {
         val wm = wifiManager
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                // Drop our own stale suggestion from a previous session first.
-                val stale = wm.networkSuggestions.filter { it.ssid == ssid }
-                if (stale.isNotEmpty()) wm.removeNetworkSuggestions(stale)
                 val suggestion = WifiNetworkSuggestion.Builder()
                     .setSsid(ssid)
                     .setWpa2Passphrase(psk)
                     .build()
+                // Best-effort cleanup of anything we suggested before.
+                // getNetworkSuggestions() is API 30 — guard it; on API 29
+                // we just remove the exact object we are about to re-add
+                // (no-op when absent) and rely on teardown for the rest.
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val stale = wm.networkSuggestions.filter { it.ssid == ssid }
+                    if (stale.isNotEmpty()) wm.removeNetworkSuggestions(stale)
+                }
+                wm.removeNetworkSuggestions(listOf(suggestion))
                 val status = wm.addNetworkSuggestions(listOf(suggestion))
-                val ok = status == WifiManager.STATUS_NETWORK_SUGGESTIONS_SUCCESS
+                val ok = status == WifiManager.STATUS_NETWORK_SUGGESTIONS_SUCCESS ||
+                    status == WifiManager.STATUS_NETWORK_SUGGESTIONS_ERROR_ADD_DUPLICATE
                 joinedSsid = if (ok) ssid else null
+                joinedSuggestion = if (ok) suggestion else null
                 ok
             } else {
                 val conf = WifiConfiguration().apply {
@@ -384,16 +393,18 @@ object SessionManager : PeerLink.Listener {
     /** Removes the silently-joined network so we never auto-rejoin it later. */
     @Suppress("DEPRECATION") // disableNetwork on the legacy path
     private fun leaveJoinedWifiNetwork() {
-        val ssid = joinedSsid
+        val suggestion = joinedSuggestion
         val netId = joinedNetworkId
         joinedSsid = null
         joinedNetworkId = null
-        if (ssid == null && netId == null) return
+        joinedSuggestion = null
+        if (suggestion == null && netId == null) return
         try {
             val wm = wifiManager
-            if (ssid != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val ours = wm.networkSuggestions.filter { it.ssid == ssid }
-                if (ours.isNotEmpty()) wm.removeNetworkSuggestions(ours)
+            if (suggestion != null) {
+                // Remove the exact object we added — no getNetworkSuggestions
+                // (that getter is API 30; this path must work on API 29 too).
+                wm.removeNetworkSuggestions(listOf(suggestion))
             }
             if (netId != null) {
                 wm.disableNetwork(netId)
