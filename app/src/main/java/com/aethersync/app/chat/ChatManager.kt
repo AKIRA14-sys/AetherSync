@@ -24,11 +24,20 @@ data class ChatMessage(
     val tick: ChatTick = ChatTick.SENDING,
     /** Stage 8: in-memory sketch PNG (never written to disk). */
     val imageBytes: ByteArray? = null,
+    /** Stage 11: in-memory voice note (AMR bytes, never on disk). */
+    val audioBytes: ByteArray? = null,
     /** Stage 8: double-tap heart, live only. */
     val reacted: Boolean = false,
     /** Stage 8: quoted snippet of an earlier message + who owned it. */
     val quote: String? = null,
     val quoteMine: Boolean = false
+)
+
+/** One stroke on the shared canvas; points are normalized (0..1). */
+data class CanvasStroke(
+    val id: String,
+    val color: String,
+    val points: List<Pair<Float, Float>>
 )
 
 /**
@@ -120,6 +129,10 @@ object ChatManager {
     private val _state = MutableStateFlow(ChatUiState())
     val state: StateFlow<ChatUiState> = _state.asStateFlow()
 
+    /** Stage 11: live shared-canvas strokes (points normalized 0..1). */
+    private val _strokes = MutableStateFlow(emptyList<CanvasStroke>())
+    val strokes: StateFlow<List<CanvasStroke>> = _strokes.asStateFlow()
+
     // sendPipe/detach are touched from the reader thread while the UI
     // sends — volatile/concurrent structures keep that honest.
     @Volatile private var sendPipe: ((ControlMessage) -> Boolean)? = null
@@ -202,6 +215,7 @@ object ChatManager {
         lastTypingSent = false
         screenVisible = false
         _state.value = ChatUiState()
+        _strokes.value = emptyList()
     }
 
     /** Stage 8: true only while the chat screen is composed AND resumed. */
@@ -258,10 +272,10 @@ object ChatManager {
     fun retry(id: String) {
         val msg = _state.value.messages.find { it.id == id && it.mine } ?: return
         markTick(id, ChatTick.SENDING)
-        val ok = if (msg.imageBytes != null) {
-            emitImageParts(msg.id, msg.imageBytes)
-        } else {
-            emit(
+        val ok = when {
+            msg.imageBytes != null -> emitParts(msg.id, msg.imageBytes, "IMG")
+            msg.audioBytes != null -> emitParts(msg.id, msg.audioBytes, "AUD")
+            else -> emit(
                 ControlMessage(
                     "MSG",
                     mapOf("id" to msg.id, "text" to msg.text, "ts" to msg.atMillis.toString())
@@ -283,36 +297,47 @@ object ChatManager {
      * us for UTF-8 safety, once by the codec). The peer reassembles and
      * acks with MSG_OK — ticks reuse the message plumbing.
      */
-    fun sendImage(png: ByteArray): Boolean {
-        if (png.isEmpty() || png.size > MAX_IMG_BYTES) return false
+    fun sendImage(png: ByteArray): Boolean = sendBlob(png, "IMG") { bytes, id ->
+        ChatMessage(
+            id = id, text = "", mine = true, atMillis = System.currentTimeMillis(),
+            imageBytes = bytes
+        )
+    }
+
+    /** Stage 11: voice note rides the same chunk machinery as sketches. */
+    fun sendAudio(amr: ByteArray): Boolean = sendBlob(amr, "AUD") { bytes, id ->
+        ChatMessage(
+            id = id, text = "", mine = true, atMillis = System.currentTimeMillis(),
+            audioBytes = bytes
+        )
+    }
+
+    private fun sendBlob(
+        bytes: ByteArray,
+        type: String,
+        wrap: (ByteArray, String) -> ChatMessage
+    ): Boolean {
+        if (bytes.isEmpty() || bytes.size > MAX_IMG_BYTES) return false
         val s = _state.value
         if (!s.connected) return false
         val id = UUID.randomUUID().toString()
-        val ts = System.currentTimeMillis()
-        _state.update {
-            it.copy(
-                messages = it.messages + ChatMessage(
-                    id = id, text = "", mine = true, atMillis = ts,
-                    imageBytes = png
-                )
-            )
-        }
-        if (!emitImageParts(id, png)) {
+        _state.update { it.copy(messages = it.messages + wrap(bytes, id)) }
+        if (!emitParts(id, bytes, type)) {
             markTick(id, ChatTick.FAILED)
             return false
         }
         return true
     }
 
-    private fun emitImageParts(id: String, png: ByteArray): Boolean {
-        val total = (png.size + IMG_CHUNK - 1) / IMG_CHUNK
+    private fun emitParts(id: String, bytes: ByteArray, type: String): Boolean {
+        val total = (bytes.size + IMG_CHUNK - 1) / IMG_CHUNK
         val b64 = java.util.Base64.getEncoder()
         for (n in 0 until total) {
             val from = n * IMG_CHUNK
-            val chunk = png.copyOfRange(from, minOf(from + IMG_CHUNK, png.size))
+            val chunk = bytes.copyOfRange(from, minOf(from + IMG_CHUNK, bytes.size))
             val ok = emit(
                 ControlMessage(
-                    "IMG",
+                    type,
                     mapOf(
                         "id" to id,
                         "n" to n.toString(),
@@ -699,54 +724,12 @@ object ChatManager {
             }
 
             "IMG" -> {
-                val id = message.field("id") ?: return true
-                val n = message.intField("n") ?: return true
-                val total = message.intField("total") ?: return true
-                val data = message.field("data") ?: return true
-                if (total !in 1..MAX_IMG_PARTS || n !in 0 until total) return true
-                val chunk = try {
-                    java.util.Base64.getDecoder().decode(data)
-                } catch (e: IllegalArgumentException) {
-                    return true
-                }
-                synchronized(imgLock) {
-                    if (imgTotals[id] == null) {
-                        imgTotals[id] = total
-                        imgParts[id] = arrayOfNulls(total)
-                    }
-                    if (imgTotals[id] != total || n >= total) return true
-                    imgParts[id]?.set(n, chunk)
-                    val parts = imgParts[id] ?: return true
-                    if (parts.any { it == null }) return true
-                    val assembled = java.io.ByteArrayOutputStream()
-                    var size = 0
-                    for (p in parts) {
-                        val bytes = p ?: return true
-                        size += bytes.size
-                        if (size > MAX_IMG_BYTES) {
-                            imgParts.remove(id)
-                            imgTotals.remove(id)
-                            return true
-                        }
-                        assembled.write(bytes)
-                    }
-                    imgParts.remove(id)
-                    imgTotals.remove(id)
-                    val png = assembled.toByteArray()
-                    if (_state.value.messages.none { it.id == id }) {
-                        _state.update {
-                            it.copy(
-                                messages = it.messages + ChatMessage(
-                                    id = id, text = "", mine = false,
-                                    atMillis = System.currentTimeMillis(),
-                                    tick = ChatTick.DELIVERED, imageBytes = png
-                                )
-                            )
-                        }
-                        notifyIncoming()
-                    }
-                    emit(ControlMessage("MSG_OK", mapOf("id" to id)))
-                }
+                assembleBlob(message, audio = false)
+                return true
+            }
+
+            "AUD" -> {
+                assembleBlob(message, audio = true)
                 return true
             }
 
@@ -909,6 +892,42 @@ object ChatManager {
                 return true
             }
 
+            "CVS_START" -> {
+                val id = message.field("id") ?: return true
+                val color = message.field("c") ?: return true
+                _strokes.update { list ->
+                    if (list.any { it.id == id }) list
+                    else list + CanvasStroke(id, color, emptyList())
+                }
+                return true
+            }
+
+            "CVS_PT" -> {
+                val id = message.field("id") ?: return true
+                val x = message.field("x")?.toFloatOrNull() ?: return true
+                val y = message.field("y")?.toFloatOrNull() ?: return true
+                _strokes.update { list ->
+                    val idx = list.indexOfFirst { it.id == id }
+                    if (idx < 0) return@update list
+                    val stroke = list[idx]
+                    list.toMutableList().apply {
+                        set(
+                            idx,
+                            stroke.copy(
+                                points = stroke.points +
+                                    (x.coerceIn(0f, 1f) to y.coerceIn(0f, 1f))
+                            )
+                        )
+                    }
+                }
+                return true
+            }
+
+            "CVS_CLEAR" -> {
+                _strokes.value = emptyList()
+                return true
+            }
+
             "GAME_KIND" -> {
                 val k = message.field("k") ?: return true
                 if (k in GAME_KINDS) {
@@ -989,6 +1008,107 @@ object ChatManager {
     }
 
     // ------------------------------------------------------------ internals
+
+    /** Shared IMG/AUD reassembly. Returns true when a message was created. */
+    private fun assembleBlob(message: ControlMessage, audio: Boolean): Boolean {
+        val id = message.field("id") ?: return false
+        val n = message.intField("n") ?: return false
+        val total = message.intField("total") ?: return false
+        val data = message.field("data") ?: return false
+        if (total !in 1..MAX_IMG_PARTS || n !in 0 until total) return false
+        val chunk = try {
+            java.util.Base64.getDecoder().decode(data)
+        } catch (e: IllegalArgumentException) {
+            return false
+        }
+        synchronized(imgLock) {
+            if (imgTotals[id] == null) {
+                imgTotals[id] = total
+                imgParts[id] = arrayOfNulls(total)
+            }
+            if (imgTotals[id] != total || n >= total) return false
+            imgParts[id]?.set(n, chunk)
+            val parts = imgParts[id] ?: return false
+            if (parts.any { it == null }) return false
+            val assembled = java.io.ByteArrayOutputStream()
+            var size = 0
+            for (p in parts) {
+                val bytes = p ?: return false
+                size += bytes.size
+                if (size > MAX_IMG_BYTES) {
+                    imgParts.remove(id)
+                    imgTotals.remove(id)
+                    return false
+                }
+                assembled.write(bytes)
+            }
+            imgParts.remove(id)
+            imgTotals.remove(id)
+            val blob = assembled.toByteArray()
+            if (_state.value.messages.none { it.id == id }) {
+                _state.update { st ->
+                    st.copy(
+                        messages = st.messages + ChatMessage(
+                            id = id, text = "", mine = false,
+                            atMillis = System.currentTimeMillis(),
+                            tick = ChatTick.DELIVERED,
+                            imageBytes = if (audio) null else blob,
+                            audioBytes = if (audio) blob else null
+                        )
+                    )
+                }
+                notifyIncoming()
+            }
+            emit(ControlMessage("MSG_OK", mapOf("id" to id)))
+            return true
+        }
+    }
+
+    // -------------------------------------------------- stage 11: canvas
+
+    /**
+     * Begin a live stroke; returns the stroke id (null when not
+     * connected). Points stream with [canvasPoint]; both phones see the
+     * stroke grow in real time. Nothing is ever persisted.
+     */
+    fun canvasStart(colorHex: String): String? {
+        if (!_state.value.connected) return null
+        val id = UUID.randomUUID().toString().take(8)
+        _strokes.update { it + CanvasStroke(id, colorHex, emptyList()) }
+        emit(ControlMessage("CVS_START", mapOf("id" to id, "c" to colorHex)))
+        return id
+    }
+
+    /** Normalized point (0..1) of an in-progress stroke. */
+    fun canvasPoint(id: String, nx: Float, ny: Float) {
+        val x = nx.coerceIn(0f, 1f)
+        val y = ny.coerceIn(0f, 1f)
+        _strokes.update { list ->
+            val idx = list.indexOfFirst { it.id == id }
+            if (idx < 0) return@update list
+            val stroke = list[idx]
+            list.toMutableList().apply {
+                set(idx, stroke.copy(points = stroke.points + (x to y)))
+            }
+        }
+        emit(
+            ControlMessage(
+                "CVS_PT",
+                mapOf(
+                    "id" to id,
+                    "x" to "%.3f".format(java.util.Locale.US, x),
+                    "y" to "%.3f".format(java.util.Locale.US, y)
+                )
+            )
+        )
+    }
+
+    /** Clear the shared canvas on both phones. */
+    fun canvasClear() {
+        if (!_state.value.connected) return
+        _strokes.value = emptyList()
+        emit(ControlMessage("CVS_CLEAR"))
+    }
 
     /** Pocket alert: fires only when the chat screen is not in front. */
     private fun notifyIncoming() {

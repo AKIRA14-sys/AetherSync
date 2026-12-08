@@ -1,10 +1,14 @@
 package com.aethersync.app.ui.screens
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.AudioManager
 import android.media.ToneGenerator
 import android.view.HapticFeedbackConstants
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.ui.draw.clip
@@ -20,7 +24,9 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.IntSize
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import androidx.compose.foundation.Image
@@ -76,7 +82,10 @@ import com.aethersync.app.chat.ChatMessage
 import com.aethersync.app.chat.ChatTick
 import com.aethersync.app.chat.ChatUiState
 import com.aethersync.app.chat.RpsGame
+import com.aethersync.app.chat.VoicePlayer
+import com.aethersync.app.chat.VoiceRecorder
 import com.aethersync.app.chat.WordList
+import com.aethersync.app.ui.components.formatSize
 import com.aethersync.app.model.SessionPhase
 import com.aethersync.app.session.SessionManager
 import com.aethersync.app.ui.components.Caption
@@ -165,6 +174,79 @@ fun ChatScreen(onBack: () -> Unit) {
     }
 
     var sketchOpen by remember { mutableStateOf(false) }
+    var canvasOpen by remember { mutableStateOf(false) }
+
+    // ---- Stage 11: voice notes ------------------------------------
+    val context = LocalContext.current
+    val recorder = remember { VoiceRecorder() }
+    var recActive by remember { mutableStateOf(false) }
+    var recStartAt by remember { mutableStateOf(0L) }
+    var recHint by remember { mutableStateOf<String?>(null) }
+    var pendingMic by remember { mutableStateOf(false) }
+
+    fun startRecording() {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingMic = true // LaunchedEffect below opens the system dialog
+            return
+        }
+        try {
+            recorder.start()
+            recActive = true
+            recStartAt = System.currentTimeMillis()
+            recHint = null
+        } catch (e: SecurityException) {
+            recHint = "Microphone permission denied — voice notes stay off."
+        } catch (e: Exception) {
+            recHint = "Microphone unavailable right now."
+        }
+    }
+
+    fun stopRecording(send: Boolean) {
+        if (!recActive) return
+        recActive = false
+        if (!send) {
+            recorder.cancel()
+            return
+        }
+        val bytes = recorder.stop()
+        if (bytes == null) {
+            recHint = "Too short — hold it for at least a second."
+        } else if (ChatManager.sendAudio(bytes)) {
+            recHint = null
+            hostView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        } else {
+            recHint = "Not connected — voice note dropped."
+        }
+    }
+
+    val micLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        pendingMic = false
+        if (granted) startRecording()
+        else recHint = "Mic permission needed for voice notes — nothing is ever recorded without you pressing record."
+    }
+
+    LaunchedEffect(pendingMic) {
+        if (!pendingMic) return@LaunchedEffect
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingMic = false
+            startRecording()
+        } else {
+            micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    // Release a live recording if the screen goes away mid-sentence.
+    DisposableEffect(recorder) {
+        onDispose {
+            if (recActive) recorder.cancel()
+        }
+    }
 
     Box(modifier = Modifier.fillMaxSize()) {
     Column(
@@ -251,8 +333,16 @@ fun ChatScreen(onBack: () -> Unit) {
                 onRetry = { ChatManager.retry(it) },
                 canSketch = connected,
                 onOpenSketch = { sketchOpen = true },
+                onOpenCanvas = { canvasOpen = true },
                 onReply = { ChatManager.setReplyTo(it) },
-                onReact = { ChatManager.sendReaction(it) }
+                onReact = { ChatManager.sendReaction(it) },
+                recActive = recActive,
+                recElapsedSec = if (recActive) (now - recStartAt) / 1000 else 0L,
+                recHint = recHint,
+                onMicTap = {
+                    if (recActive) stopRecording(send = true) else startRecording()
+                },
+                onCancelRec = { stopRecording(send = false) }
             )
         } else {
             GameView(
@@ -277,6 +367,13 @@ fun ChatScreen(onBack: () -> Unit) {
             }
         )
     }
+
+    if (canvasOpen) {
+        CanvasOverlay(
+            connected = connected,
+            onClose = { canvasOpen = false }
+        )
+    }
     }
 }
 
@@ -294,8 +391,14 @@ private fun ChatView(
     onRetry: (String) -> Unit,
     canSketch: Boolean,
     onOpenSketch: () -> Unit,
+    onOpenCanvas: () -> Unit,
     onReply: (ChatMessage) -> Unit,
-    onReact: (String) -> Unit
+    onReact: (String) -> Unit,
+    recActive: Boolean,
+    recElapsedSec: Long,
+    recHint: String?,
+    onMicTap: () -> Unit,
+    onCancelRec: () -> Unit
 ) {
     val listState = rememberLazyListState()
     val totalItems = chat.messages.size + if (chat.peerTyping) 1 else 0
@@ -397,37 +500,81 @@ private fun ChatView(
         Spacer(modifier = Modifier.height(8.dp))
     }
 
-    // Pencil (sketch pad) + swipe-up compose card share one row.
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Box(
+    // Stage 11: hint line for mic issues / recording rules.
+    recHint?.let { hint ->
+        Spacer(modifier = Modifier.height(6.dp))
+        Caption(text = hint, color = DangerRed)
+    }
+
+    if (recActive) {
+        // Recording panel replaces the compose card while the mic is hot.
+        Row(
             modifier = Modifier
-                .size(52.dp)
-                .background(
-                    if (canSketch) GlassWhite else GlassWhite.copy(alpha = 0.4f),
-                    RoundedCornerShape(14.dp)
-                )
-                .let { if (canSketch) it.clickable { onOpenSketch() } else it }
-                .padding(6.dp),
-            contentAlignment = Alignment.Center
+                .fillMaxWidth()
+                .background(GlassWhite, RoundedCornerShape(18.dp))
+                .padding(horizontal = 14.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
+            Box(
+                modifier = Modifier
+                    .size(14.dp)
+                    .background(DangerRed, RoundedCornerShape(7.dp))
+            )
+            Spacer(modifier = Modifier.width(10.dp))
             Text(
-                text = "✏️",
-                fontSize = 20.sp,
-                modifier = Modifier.graphicsLayer { alpha = if (canSketch) 1f else 0.4f }
+                text = "REC %d:%02d".format(recElapsedSec / 60, recElapsedSec % 60),
+                color = DangerRed,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Black,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = "SEND",
+                color = AccentCyan,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .background(AccentCyan.copy(alpha = 0.14f), RoundedCornerShape(10.dp))
+                    .clickable { onMicTap() }
+                    .padding(horizontal = 12.dp, vertical = 9.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = "✕",
+                color = DangerRed,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .background(DangerRed.copy(alpha = 0.14f), RoundedCornerShape(10.dp))
+                    .clickable { onCancelRec() }
+                    .padding(horizontal = 12.dp, vertical = 9.dp)
             )
         }
-        Spacer(modifier = Modifier.width(10.dp))
-        ComposeCard(
-            modifier = Modifier.weight(1f),
-            draft = draft,
-            onDraftChange = onDraftChange,
-            canSend = connected && draft.isNotBlank(),
-            connected = connected,
-            onSend = onSend
-        )
+    } else {
+        // Pencil / mic / hands + swipe-up compose card share one row.
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            SmallToolButton(emoji = "✏️", enabled = canSketch, onClick = onOpenSketch)
+            Spacer(modifier = Modifier.width(8.dp))
+            SmallToolButton(
+                emoji = "🎤",
+                enabled = connected,
+                onClick = onMicTap
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            SmallToolButton(emoji = "🤝", enabled = connected, onClick = onOpenCanvas)
+            Spacer(modifier = Modifier.width(8.dp))
+            ComposeCard(
+                modifier = Modifier.weight(1f),
+                draft = draft,
+                onDraftChange = onDraftChange,
+                canSend = connected && draft.isNotBlank(),
+                connected = connected,
+                onSend = onSend
+            )
+        }
     }
     }
 }
@@ -721,6 +868,12 @@ private fun MessageBubble(
                             fontSize = 14.sp
                         )
                     }
+                    Spacer(modifier = Modifier.height(6.dp))
+                }
+
+                // Stage 11: voice note — plays from memory, no file.
+                msg.audioBytes?.let { bytes ->
+                    VoiceBubble(bytes = bytes, mine = msg.mine)
                     Spacer(modifier = Modifier.height(6.dp))
                 }
 
@@ -1805,6 +1958,268 @@ private fun HmView(chat: ChatUiState, connected: Boolean) {
             "The host picks the word — every guess syncs live."
         }
     )
+}
+
+/** Stage 11: playable voice-note bubble (AMR held in memory). */
+@Composable
+private fun VoiceBubble(bytes: ByteArray, mine: Boolean) {
+    var playing by remember { mutableStateOf(false) }
+    var player by remember { mutableStateOf<VoicePlayer?>(null) }
+    DisposableEffect(bytes) {
+        onDispose {
+            player?.release()
+            player = null
+        }
+    }
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .background(
+                if (mine) Color.White.copy(alpha = 0.16f) else AccentPurple.copy(alpha = 0.14f),
+                RoundedCornerShape(12.dp)
+            )
+            .clickable {
+                if (playing) {
+                    player?.stop()
+                    playing = false
+                } else {
+                    try {
+                        val p = player ?: VoicePlayer(bytes).also { player = it }
+                        p.play { playing = false }
+                        playing = true
+                    } catch (e: Exception) {
+                        playing = false
+                    }
+                }
+            }
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+    ) {
+        Text(
+            text = if (playing) "⏸" else "▶",
+            fontSize = 18.sp,
+            color = if (mine) Color.White else AccentPurple
+        )
+        Spacer(modifier = Modifier.width(10.dp))
+        Column {
+            Text(
+                text = if (playing) "Playing…" else "Voice note",
+                color = if (mine) Color.White else MaterialTheme.colorScheme.onSurface,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = "🎤 ${formatSize(bytes.size.toLong())}",
+                color = if (mine) Color.White.copy(alpha = 0.7f)
+                else MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 11.sp
+            )
+        }
+    }
+}
+
+/**
+ * Stage 11: live shared canvas — every stroke streams to the other phone
+ * as it is drawn (normalized points, so any screen size matches). All
+ * memory-only; cleared on session end or the CLEAR button.
+ */
+@Composable
+private fun CanvasOverlay(connected: Boolean, onClose: () -> Unit) {
+    val strokes by ChatManager.strokes.collectAsState()
+    var inkColor by remember { mutableStateOf(Color.White) }
+    val palette = listOf(Color.White, AccentPurple, AccentCyan)
+    var canvasSize by remember { mutableStateOf(IntSize.Zero) }
+
+    fun colorHex(c: Color): String =
+        "#%08X".format(java.util.Locale.US, c.toArgb().toLong() and 0xFFFFFFFFL)
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF08080C))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(20.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "🤝 LIVE CANVAS",
+                    color = MaterialTheme.colorScheme.onBackground,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Black,
+                    letterSpacing = 1.sp,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = "CLEAR",
+                    color = AccentCyan,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .background(AccentCyan.copy(alpha = 0.12f), RoundedCornerShape(10.dp))
+                        .clickable { ChatManager.canvasClear() }
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "✕",
+                    color = DangerRed,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .background(DangerRed.copy(alpha = 0.14f), RoundedCornerShape(10.dp))
+                        .clickable { onClose() }
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                )
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+            Caption(
+                text = if (connected) {
+                    "Both phones draw here live · nothing is ever saved"
+                } else "Not connected — drawing stays on this screen only.",
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Canvas(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .background(Color(0xFF0D0D14), RoundedCornerShape(18.dp))
+                    .onSizeChanged { canvasSize = it }
+                    .pointerInput(connected, inkColor) {
+                        var currentId: String? = null
+                        var lastSentX = -999f
+                        var lastSentY = -999f
+                        val minStepPx = 9f
+                        detectDragGestures(
+                            onDragStart = { start ->
+                                lastSentX = -999f
+                                lastSentY = -999f
+                                currentId =
+                                    if (connected) ChatManager.canvasStart(colorHex(inkColor))
+                                    else null
+                                currentId?.let { id ->
+                                    if (size.width > 0 && size.height > 0) {
+                                        lastSentX = start.x
+                                        lastSentY = start.y
+                                        ChatManager.canvasPoint(
+                                            id,
+                                            start.x / size.width,
+                                            start.y / size.height
+                                        )
+                                    }
+                                }
+                            },
+                            onDrag = { change, _ ->
+                                change.consume()
+                                val id = currentId ?: return@detectDragGestures
+                                val pos = change.position
+                                val moved = kotlin.math.hypot(
+                                    pos.x - lastSentX, pos.y - lastSentY
+                                )
+                                if (moved >= minStepPx && size.width > 0 && size.height > 0) {
+                                    lastSentX = pos.x
+                                    lastSentY = pos.y
+                                    ChatManager.canvasPoint(
+                                        id,
+                                        pos.x / size.width,
+                                        pos.y / size.height
+                                    )
+                                }
+                            },
+                            onDragEnd = { currentId = null },
+                            onDragCancel = { currentId = null }
+                        )
+                    }
+            ) {
+                fun drawStroke(st: com.aethersync.app.chat.CanvasStroke) {
+                    if (st.points.isEmpty()) return
+                    val w = size.width
+                    val h = size.height
+                    val path = Path().apply {
+                        moveTo(st.points.first().first * w, st.points.first().second * h)
+                        if (st.points.size == 1) {
+                            lineTo(st.points.first().first * w + 0.5f, st.points.first().second * h + 0.5f)
+                        } else {
+                            for (i in 1 until st.points.size) {
+                                lineTo(st.points[i].first * w, st.points[i].second * h)
+                            }
+                        }
+                    }
+                    val col = try {
+                        Color(st.color.removePrefix("#").toLong(16))
+                    } catch (e: Exception) {
+                        Color.White
+                    }
+                    drawPath(
+                        path = path,
+                        color = col,
+                        style = Stroke(width = 7f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                    )
+                }
+                strokes.forEach { drawStroke(it) }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                palette.forEach { c ->
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .padding(3.dp)
+                            .background(c, RoundedCornerShape(17.dp))
+                            .let {
+                                if (inkColor == c) {
+                                    it.background(
+                                        AccentCyan.copy(alpha = 0.35f),
+                                        RoundedCornerShape(17.dp)
+                                    )
+                                } else it
+                            }
+                            .clickable { inkColor = c },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (inkColor == c) {
+                            Text(text = "●", color = Color(0xFF08080C), fontSize = 10.sp)
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                }
+            }
+        }
+    }
+}
+
+/** Compact round tool button used in the chat input row. */
+@Composable
+private fun SmallToolButton(emoji: String, enabled: Boolean, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .size(48.dp)
+            .background(
+                if (enabled) GlassWhite else GlassWhite.copy(alpha = 0.4f),
+                RoundedCornerShape(14.dp)
+            )
+            .let { if (enabled) it.clickable { onClick() } else it },
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = emoji,
+            fontSize = 19.sp,
+            modifier = Modifier.graphicsLayer { alpha = if (enabled) 1f else 0.4f }
+        )
+    }
 }
 
 // ------------------------------------------------------------- view switcher

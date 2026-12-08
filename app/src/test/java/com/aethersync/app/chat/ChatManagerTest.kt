@@ -308,6 +308,94 @@ class ChatManagerTest {
         assertEquals("hm", ChatManager.state.value.gameKind)
     }
 
+    // --------------------------------------------------- stage 11: voice/canvas
+
+    @Test
+    fun `sendAudio chunks as AUD and records the bubble`() {
+        attach()
+        val amr = ByteArray(ChatManager.IMG_CHUNK + 300) { (it % 127).toByte() }
+        assertTrue(ChatManager.sendAudio(amr))
+        val parts = sent.filter { it.type == "AUD" }
+        assertEquals(2, parts.size)
+        val rebuilt = parts.sortedBy { it.intField("n")!! }
+            .map { Base64.getDecoder().decode(it.field("data")!!) }
+            .reduce { acc, b -> acc + b }
+        assertTrue(amr.contentEquals(rebuilt))
+        val bubble = ChatManager.state.value.messages.single()
+        assertNotNull(bubble.audioBytes)
+        assertEquals(null, bubble.imageBytes)
+    }
+
+    @Test
+    fun `inbound AUD assembles into an audio message`() {
+        attach()
+        val amr = ByteArray(500) { 7 }
+        val part = ControlMessage(
+            "AUD",
+            mapOf(
+                "id" to "a1", "n" to "0", "total" to "1",
+                "data" to Base64.getEncoder().encodeToString(amr)
+            )
+        )
+        receive(part)
+        val bubble = ChatManager.state.value.messages.single()
+        assertNotNull(bubble.audioBytes)
+        assertTrue(amr.contentEquals(bubble.audioBytes!!))
+        assertEquals(null, bubble.imageBytes)
+        assertEquals("a1", last("MSG_OK")!!.field("id"))
+    }
+
+    @Test
+    fun `canvas strokes stream and clear on both sides`() {
+        attach()
+        val id = ChatManager.canvasStart("#FF8B5CF6")!!
+        ChatManager.canvasPoint(id, 0.5f, 0.25f)
+        ChatManager.canvasPoint(id, 0.6f, 0.3f)
+        val local = ChatManager.strokes.value.single()
+        assertEquals(id, local.id)
+        assertEquals(2, local.points.size)
+        // Wire traffic: one START + two PTs.
+        assertEquals(1, sent.count { it.type == "CVS_START" })
+        assertEquals(2, sent.count { it.type == "CVS_PT" })
+
+        // Peer's stroke arrives.
+        receive(ControlMessage("CVS_START", mapOf("id" to "peer1", "c" to "#FFFFFFFF")))
+        receive(
+            ControlMessage(
+                "CVS_PT",
+                mapOf("id" to "peer1", "x" to "0.100", "y" to "0.900")
+            )
+        )
+        assertEquals(2, ChatManager.strokes.value.size)
+        assertEquals(0.1f, ChatManager.strokes.value[1].points.single().first, 0.001f)
+
+        ChatManager.canvasClear()
+        assertTrue(ChatManager.strokes.value.isEmpty())
+        receive(ControlMessage("CVS_CLEAR"))
+        assertEquals(0, ChatManager.strokes.value.size)
+    }
+
+    @Test
+    fun `points for unknown strokes are ignored`() {
+        attach()
+        receive(
+            ControlMessage(
+                "CVS_PT",
+                mapOf("id" to "ghost", "x" to "0.5", "y" to "0.5")
+            )
+        )
+        assertTrue(ChatManager.strokes.value.isEmpty())
+    }
+
+    @Test
+    fun `detach wipes the shared canvas too`() {
+        attach()
+        val id = ChatManager.canvasStart("#FFFFFFFF")!!
+        ChatManager.canvasPoint(id, 0.1f, 0.1f)
+        ChatManager.detach()
+        assertTrue(ChatManager.strokes.value.isEmpty())
+    }
+
     // ------------------------------------------------------------ lifecycle
 
     @Test
