@@ -45,8 +45,13 @@ class SecureChannel private constructor(
     private val writeLock = Any()
     private val random = SecureRandom()
 
+    /** Set after any authentication/length failure: the stream is untrusted. */
+    @Volatile
+    private var broken = false
+
     /** Sends one encrypted frame. Thread-safe; frames never interleave. */
     fun writeFrame(payload: ByteArray) {
+        if (broken) throw IOException("channel closed after authentication failure")
         val nonce = ByteArray(NONCE_BYTES).also { random.nextBytes(it) }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(TAG_BITS, nonce))
@@ -62,12 +67,14 @@ class SecureChannel private constructor(
 
     /** Receives one encrypted frame. Throws on tampering or malformed input. */
     fun readFrame(): ByteArray {
+        if (broken) throw IOException("channel closed after authentication failure")
         val length = try {
             input.readInt()
         } catch (e: IOException) {
             throw e
         }
         if (length < TAG_BYTES || length > MAX_FRAME_BYTES) {
+            broken = true
             throw IOException("invalid frame length $length")
         }
         val nonce = ByteArray(NONCE_BYTES)
@@ -79,6 +86,7 @@ class SecureChannel private constructor(
         return try {
             cipher.doFinal(ciphertext)
         } catch (e: Exception) {
+            broken = true
             throw IOException("message authentication failed (tampered frame)", e)
         }
     }

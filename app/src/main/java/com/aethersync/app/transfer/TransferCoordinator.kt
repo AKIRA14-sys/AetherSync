@@ -272,6 +272,11 @@ class TransferCoordinator(
         }
         synchronized(lock) {
             if (closed) return
+            // A fresh OFFER supersedes a stale abort for this id: after a
+            // cancel, duplicate FILE_ABORTs can arrive once our receive
+            // state is gone, and a later retry legitimately re-offers the
+            // same fileId.
+            peerAbortedIds.remove(file.fileId)
             if (currentIncoming == null && !receiveWorkerRunning && pendingOffers.isEmpty()) {
                 receiveWorkerRunning = true
                 startWorker("swipedrop-receive") { receiveWorker(file) }
@@ -645,6 +650,7 @@ class TransferCoordinator(
                 FileTransferService.receiveStream(
                     nextFrame = { nextIncomingFrame(state) },
                     expectedSize = file.size,
+                    alreadyBytes = existing,
                     sink = out,
                     digest = digest,
                     isLocallyCancelled = { state.localCancel || closed },
@@ -692,6 +698,12 @@ class TransferCoordinator(
             }
 
             is FileTransferService.PumpResult.Failed -> {
+                sendControlQuietly(
+                    ControlMessage(
+                        "FILE_ACK",
+                        mapOf("id" to id, "ok" to "0", "reason" to (result.reason ?: "receive failed"))
+                    )
+                )
                 mark(session, SessionStatus.FAILED, result.reason)
             }
         }

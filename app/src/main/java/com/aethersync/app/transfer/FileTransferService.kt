@@ -149,6 +149,8 @@ object FileTransferService {
     fun receiveStream(
         nextFrame: () -> FrameEvent,
         expectedSize: Long,
+        /** Bytes already present on disk from a previous partial receive. */
+        alreadyBytes: Long = 0L,
         sink: OutputStream,
         digest: MessageDigest?,
         isLocallyCancelled: () -> Boolean,
@@ -158,7 +160,7 @@ object FileTransferService {
         var lastReport = startNanos
         var localCancelled = false
         return try {
-            var received = 0L
+            var received = alreadyBytes
             var result: PumpResult = PumpResult.Completed
             loop@ while (true) {
                 val event = nextFrame()
