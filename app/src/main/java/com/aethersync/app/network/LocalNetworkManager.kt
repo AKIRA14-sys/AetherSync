@@ -246,11 +246,26 @@ class LocalNetworkManager(context: Context) {
         serverSocket = null
     }
 
-    /** Blocking dial — call from a background thread. */
+    /**
+     * Blocking dial with a real *connect* deadline — call from a background
+     * thread. The old `Socket(address, port)` form had no connect timeout
+     * (`soTimeout` only bounds later reads), so an unreachable host could
+     * park the UI on "Connecting…" for minutes.
+     */
     fun connectSocket(address: InetAddress, port: Int, timeoutMs: Int = 10_000): Socket {
-        return Socket(address, port).apply {
-            soTimeout = timeoutMs
-            tcpNoDelay = true
+        val socket = Socket()
+        try {
+            socket.connect(java.net.InetSocketAddress(address, port), timeoutMs)
+            socket.soTimeout = timeoutMs
+            socket.tcpNoDelay = true
+            return socket
+        } catch (e: Exception) {
+            try {
+                socket.close()
+            } catch (ignored: Exception) {
+                // ignore
+            }
+            throw e
         }
     }
 

@@ -299,7 +299,8 @@ object SessionManager : PeerLink.Listener {
                 startLink(socket, HandshakeRole.CLIENT)
             } catch (e: Exception) {
                 joinToken = null
-                activeLink.set(null)
+                // startLink already released its own slot (compareAndSet);
+                // never blanket-clear here — that could wipe a live link.
                 setError(
                     "Pairing failed — check the code and that it has not expired, then try again."
                 )
@@ -325,9 +326,34 @@ object SessionManager : PeerLink.Listener {
             listener = this,
             expiresAtMillis = if (role == HandshakeRole.SERVER) codeExpiresAt else Long.MAX_VALUE
         )
-        activeLink.set(link)
+        // CAS so a second simultaneous guest can never clobber a live link.
+        if (!activeLink.compareAndSet(null, link)) {
+            try {
+                socket.close()
+            } catch (e: Exception) {
+                // ignore
+            }
+            throw IllegalStateException("a session is already active")
+        }
         setPhase(SessionPhase.CONNECTING, _state.value.role)
-        link.start() // blocking handshake on this IO coroutine
+        try {
+            link.start() // blocking handshake on this IO coroutine
+        } catch (e: Exception) {
+            // Handshake failed (wrong/expired code, timeout, forged hello):
+            // release the slot so the NEXT attempt is not silently refused,
+            // and put the host back on its hosting panel. Without this the
+            // dead link stayed "active" forever and one failure wedged the
+            // whole connection path until app restart.
+            activeLink.compareAndSet(link, null)
+            if (role == HandshakeRole.SERVER &&
+                _state.value.phase == SessionPhase.CONNECTING &&
+                _state.value.role == SessionRole.HOST
+            ) {
+                setPhase(SessionPhase.HOSTING, SessionRole.HOST)
+                startDiscoveryLoop()
+            }
+            throw e
+        }
     }
 
     // ------------------------------------------------------------- PeerLink callbacks
