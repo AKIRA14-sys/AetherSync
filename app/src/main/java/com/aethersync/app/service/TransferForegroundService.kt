@@ -261,7 +261,44 @@ class TransferForegroundService : Service() {
     companion object {
         private const val NOTIFICATION_ID = 42
         private const val CHANNEL_TRANSFERS = "swipedrop_transfers"
-        private const val CHANNEL_ALERTS = "swipedrop_alerts"
+        const val CHANNEL_ALERTS = "swipedrop_alerts"
+
+        /**
+         * Stage 8 pocket alert: tells you a message arrived WITHOUT ever
+         * showing its text (disappearing chat stays private — the lock
+         * screen only learns that a message exists).
+         */
+        fun notifyNewMessage(context: Context, peerName: String?) {
+            try {
+                val nm = context.getSystemService(android.app.NotificationManager::class.java)
+                    ?: return
+                // Channel is created with the service; recreate is idempotent.
+                nm.createNotificationChannel(
+                    android.app.NotificationChannel(
+                        CHANNEL_ALERTS,
+                        "SwipeDrop alerts",
+                        android.app.NotificationManager.IMPORTANCE_DEFAULT
+                    )
+                )
+                val openIntent = PendingIntent.getActivity(
+                    context, 99,
+                    Intent(context, MainActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                val notification = NotificationCompat.Builder(context, CHANNEL_ALERTS)
+                    .setSmallIcon(android.R.drawable.stat_notify_chat)
+                    .setContentTitle("New message")
+                    .setContentText("From ${peerName ?: "your friend"} — open SwipeDrop to read")
+                    .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                    .setAutoCancel(true)
+                    .setContentIntent(openIntent)
+                    .build()
+                nm.notify("swipedrop_chat", 43, notification)
+            } catch (e: Exception) {
+                // Missing POST_NOTIFICATIONS or a weird OEM — never crash chat.
+            }
+        }
         const val ACTION_CANCEL_ALL = "com.aethersync.app.action.CANCEL_ALL"
 
         fun start(context: Context) {

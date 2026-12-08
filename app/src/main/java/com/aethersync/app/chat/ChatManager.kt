@@ -15,7 +15,14 @@ data class ChatMessage(
     val text: String,
     val mine: Boolean,
     val atMillis: Long,
-    val tick: ChatTick = ChatTick.SENDING
+    val tick: ChatTick = ChatTick.SENDING,
+    /** Stage 8: in-memory sketch PNG (never written to disk). */
+    val imageBytes: ByteArray? = null,
+    /** Stage 8: double-tap heart, live only. */
+    val reacted: Boolean = false,
+    /** Stage 8: quoted snippet of an earlier message + who owned it. */
+    val quote: String? = null,
+    val quoteMine: Boolean = false
 )
 
 /**
@@ -31,6 +38,7 @@ data class ChatUiState(
     val startedAtMillis: Long = 0L,
     val messages: List<ChatMessage> = emptyList(),
     val peerTyping: Boolean = false,
+    val replyTo: ChatMessage? = null,
     val board: List<Char> = List(9) { TicTacToeGame.EMPTY },
     val turn: Char? = null,
     val gameOver: Boolean = false,
@@ -57,6 +65,11 @@ data class ChatUiState(
 object ChatManager {
 
     const val MAX_TEXT = 2000
+    /** Stage 8 sketch limits: PNG chunks ride the 16 KiB control line
+     *  (the codec base64s once, we base64 the chunk once → 8 KiB raw). */
+    const val IMG_CHUNK = 8 * 1024
+    const val MAX_IMG_BYTES = 300 * 1024
+    const val MAX_IMG_PARTS = 40
 
     private val _state = MutableStateFlow(ChatUiState())
     val state: StateFlow<ChatUiState> = _state.asStateFlow()
@@ -69,17 +82,33 @@ object ChatManager {
     private val seenSent: MutableSet<String> =
         java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     @Volatile private var lastTypingSent = false
+    @Volatile private var screenVisible = false
+    @Volatile private var onIncoming: (() -> Unit)? = null
+    private val imgLock = Any()
+    private val imgParts = HashMap<String, Array<ByteArray?>>()
+    private val imgTotals = HashMap<String, Int>()
 
     // ------------------------------------------------------------- lifecycle
 
     /** Called by SessionManager once both humans approved the session. */
-    fun attach(sendControl: (ControlMessage) -> Boolean, isHost: Boolean, peerName: String?) {
+    fun attach(
+        sendControl: (ControlMessage) -> Boolean,
+        isHost: Boolean,
+        peerName: String?,
+        onIncoming: (() -> Unit)? = null
+    ) {
         sendPipe = sendControl
+        this.onIncoming = onIncoming
         synchronized(gameLock) {
             game = TicTacToeGame(hostIsX = isHost)
         }
+        synchronized(imgLock) {
+            imgParts.clear()
+            imgTotals.clear()
+        }
         seenSent.clear()
         lastTypingSent = false
+        screenVisible = false
         _state.value = ChatUiState(
             connected = true,
             isHost = isHost,
@@ -92,15 +121,31 @@ object ChatManager {
     /** Session ended — everything disappears (nothing was ever saved). */
     fun detach() {
         sendPipe = null
+        onIncoming = null
         synchronized(gameLock) { game = null }
+        synchronized(imgLock) {
+            imgParts.clear()
+            imgTotals.clear()
+        }
         seenSent.clear()
         lastTypingSent = false
+        screenVisible = false
         _state.value = ChatUiState()
+    }
+
+    /** Stage 8: true only while the chat screen is composed AND resumed. */
+    fun setScreenVisible(v: Boolean) {
+        screenVisible = v
+    }
+
+    /** Stage 8: quote chip / cancel. */
+    fun setReplyTo(msg: ChatMessage?) {
+        _state.update { it.copy(replyTo = msg) }
     }
 
     /** Leaving the chat screen — the spec: close the chat, it's gone. */
     fun clearMessages() {
-        _state.update { it.copy(messages = emptyList(), peerTyping = false) }
+        _state.update { it.copy(messages = emptyList(), peerTyping = false, replyTo = null) }
     }
 
     // -------------------------------------------------------------- sending
@@ -113,27 +158,45 @@ object ChatManager {
         if (!s.connected) return false
         val id = UUID.randomUUID().toString()
         val ts = System.currentTimeMillis()
+        val reply = s.replyTo
         _state.update {
-            it.copy(messages = it.messages + ChatMessage(id, text, mine = true, atMillis = ts))
+            it.copy(
+                messages = it.messages + ChatMessage(
+                    id = id, text = text, mine = true, atMillis = ts,
+                    quote = reply?.let { q -> quoteText(q) },
+                    quoteMine = reply?.mine == true
+                ),
+                replyTo = null
+            )
         }
-        val ok = emit(
-            ControlMessage("MSG", mapOf("id" to id, "text" to text, "ts" to ts.toString()))
-        )
+        val fields = mutableMapOf("id" to id, "text" to text, "ts" to ts.toString())
+        reply?.let {
+            fields["q"] = quoteText(it)
+            fields["qmine"] = if (it.mine) "1" else "0"
+        }
+        val ok = emit(ControlMessage("MSG", fields))
         if (!ok) markTick(id, ChatTick.FAILED)
         else setTyping(false)
         return ok
     }
 
+    private fun quoteText(q: ChatMessage): String =
+        (if (q.imageBytes != null) "✏️ drawing" else q.text).take(120)
+
     /** Tap-to-retry on a failed bubble. */
     fun retry(id: String) {
         val msg = _state.value.messages.find { it.id == id && it.mine } ?: return
         markTick(id, ChatTick.SENDING)
-        val ok = emit(
-            ControlMessage(
-                "MSG",
-                mapOf("id" to msg.id, "text" to msg.text, "ts" to msg.atMillis.toString())
+        val ok = if (msg.imageBytes != null) {
+            emitImageParts(msg.id, msg.imageBytes)
+        } else {
+            emit(
+                ControlMessage(
+                    "MSG",
+                    mapOf("id" to msg.id, "text" to msg.text, "ts" to msg.atMillis.toString())
+                )
             )
-        )
+        }
         if (!ok) markTick(id, ChatTick.FAILED)
     }
 
@@ -142,6 +205,67 @@ object ChatManager {
         if (!_state.value.connected || v == lastTypingSent) return
         lastTypingSent = v
         emit(ControlMessage("TYPING", mapOf("v" to if (v) "1" else "0")))
+    }
+
+    /**
+     * Stage 8: send a sketch as ordered IMG chunks (base64 twice: once by
+     * us for UTF-8 safety, once by the codec). The peer reassembles and
+     * acks with MSG_OK — ticks reuse the message plumbing.
+     */
+    fun sendImage(png: ByteArray): Boolean {
+        if (png.isEmpty() || png.size > MAX_IMG_BYTES) return false
+        val s = _state.value
+        if (!s.connected) return false
+        val id = UUID.randomUUID().toString()
+        val ts = System.currentTimeMillis()
+        _state.update {
+            it.copy(
+                messages = it.messages + ChatMessage(
+                    id = id, text = "", mine = true, atMillis = ts,
+                    imageBytes = png
+                )
+            )
+        }
+        if (!emitImageParts(id, png)) {
+            markTick(id, ChatTick.FAILED)
+            return false
+        }
+        return true
+    }
+
+    private fun emitImageParts(id: String, png: ByteArray): Boolean {
+        val total = (png.size + IMG_CHUNK - 1) / IMG_CHUNK
+        val b64 = java.util.Base64.getEncoder()
+        for (n in 0 until total) {
+            val from = n * IMG_CHUNK
+            val chunk = png.copyOfRange(from, minOf(from + IMG_CHUNK, png.size))
+            val ok = emit(
+                ControlMessage(
+                    "IMG",
+                    mapOf(
+                        "id" to id,
+                        "n" to n.toString(),
+                        "total" to total.toString(),
+                        "data" to b64.encodeToString(chunk)
+                    )
+                )
+            )
+            if (!ok) return false
+        }
+        return true
+    }
+
+    /** Stage 8: double-tap toggles a live ❤️ on either side. */
+    fun sendReaction(id: String) {
+        val msg = _state.value.messages.find { it.id == id } ?: return
+        if (!_state.value.connected) return
+        val on = !msg.reacted
+        _state.update { st ->
+            st.copy(
+                messages = st.messages.map { if (it.id == id) it.copy(reacted = on) else it }
+            )
+        }
+        emit(ControlMessage("REACT", mapOf("id" to id, "on" to if (on) "1" else "0")))
     }
 
     /** Tell the peer everything on screen has been read. */
@@ -192,15 +316,19 @@ object ChatManager {
                 val text = message.field("text") ?: return true
                 val ts = message.longField("ts") ?: System.currentTimeMillis()
                 if (_state.value.messages.none { it.id == id }) {
+                    val quote = message.field("q")
                     _state.update {
                         it.copy(
                             messages = it.messages + ChatMessage(
                                 id = id, text = text.take(MAX_TEXT),
-                                mine = false, atMillis = ts, tick = ChatTick.DELIVERED
+                                mine = false, atMillis = ts, tick = ChatTick.DELIVERED,
+                                quote = quote,
+                                quoteMine = message.field("qmine") == "1"
                             ),
                             peerTyping = false
                         )
                     }
+                    notifyIncoming()
                 }
                 emit(ControlMessage("MSG_OK", mapOf("id" to id)))
                 return true
@@ -219,6 +347,71 @@ object ChatManager {
             "TYPING" -> {
                 val v = message.field("v") == "1"
                 _state.update { it.copy(peerTyping = v) }
+                return true
+            }
+
+            "IMG" -> {
+                val id = message.field("id") ?: return true
+                val n = message.intField("n") ?: return true
+                val total = message.intField("total") ?: return true
+                val data = message.field("data") ?: return true
+                if (total !in 1..MAX_IMG_PARTS || n !in 0 until total) return true
+                val chunk = try {
+                    java.util.Base64.getDecoder().decode(data)
+                } catch (e: IllegalArgumentException) {
+                    return true
+                }
+                synchronized(imgLock) {
+                    if (imgTotals[id] == null) {
+                        imgTotals[id] = total
+                        imgParts[id] = arrayOfNulls(total)
+                    }
+                    if (imgTotals[id] != total || n >= total) return true
+                    imgParts[id]?.set(n, chunk)
+                    val parts = imgParts[id] ?: return true
+                    if (parts.any { it == null }) return true
+                    val assembled = java.io.ByteArrayOutputStream()
+                    var size = 0
+                    for (p in parts) {
+                        val bytes = p ?: return true
+                        size += bytes.size
+                        if (size > MAX_IMG_BYTES) {
+                            imgParts.remove(id)
+                            imgTotals.remove(id)
+                            return true
+                        }
+                        assembled.write(bytes)
+                    }
+                    imgParts.remove(id)
+                    imgTotals.remove(id)
+                    val png = assembled.toByteArray()
+                    if (_state.value.messages.none { it.id == id }) {
+                        _state.update {
+                            it.copy(
+                                messages = it.messages + ChatMessage(
+                                    id = id, text = "", mine = false,
+                                    atMillis = System.currentTimeMillis(),
+                                    tick = ChatTick.DELIVERED, imageBytes = png
+                                )
+                            )
+                        }
+                        notifyIncoming()
+                    }
+                    emit(ControlMessage("MSG_OK", mapOf("id" to id)))
+                }
+                return true
+            }
+
+            "REACT" -> {
+                val id = message.field("id") ?: return true
+                val on = message.field("on") == "1"
+                _state.update { st ->
+                    st.copy(
+                        messages = st.messages.map {
+                            if (it.id == id) it.copy(reacted = on) else it
+                        }
+                    )
+                }
                 return true
             }
 
@@ -245,6 +438,17 @@ object ChatManager {
     }
 
     // ------------------------------------------------------------ internals
+
+    /** Pocket alert: fires only when the chat screen is not in front. */
+    private fun notifyIncoming() {
+        if (!screenVisible) {
+            try {
+                onIncoming?.invoke()
+            } catch (e: Exception) {
+                // notifications are best-effort; chat still works
+            }
+        }
+    }
 
     private fun emit(msg: ControlMessage): Boolean = try {
         sendPipe?.invoke(msg) == true
