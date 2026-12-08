@@ -178,6 +178,7 @@ class LocalNetworkManager(context: Context) {
     }
 
     /** Host role: creates the group (this device becomes the group owner). */
+    @SuppressLint("MissingPermission") // enforced: UI requests NEARBY_WIFI_DEVICES/ACCESS_FINE_LOCATION first
     fun createGroup(onResult: (Boolean) -> Unit) {
         manager.createGroup(channel, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {

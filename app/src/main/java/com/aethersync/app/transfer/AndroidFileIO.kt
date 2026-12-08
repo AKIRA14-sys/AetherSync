@@ -63,6 +63,9 @@ class AndroidIncomingSink(
     // ------------------------------------------------------------- Android 10+
 
     private fun publishViaMediaStore(safeName: String): String {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.Q) {
+            throw IOException("MediaStore publish requires Android 10+")
+        }
         val resolver = context.contentResolver
         val name = uniqueName(existingMediaStoreNames(resolver), safeName)
         val values = ContentValues().apply {
@@ -93,6 +96,7 @@ class AndroidIncomingSink(
     }
 
     private fun existingMediaStoreNames(resolver: android.content.ContentResolver): Set<String> {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.Q) return emptySet()
         val names = mutableSetOf<String>()
         resolver.query(
             MediaStore.Downloads.EXTERNAL_CONTENT_URI,

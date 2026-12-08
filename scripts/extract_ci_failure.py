@@ -22,7 +22,7 @@ def emitLintReports(emit) -> None:
         except Exception:
             continue
         for issue in tree.getroot().iter("issue"):
-            if issue.get("severity") != "Error":
+            if issue.get("severity") not in ("Error", "Fatal"):
                 continue
             msg = (issue.get("message") or "").replace("\n", " ")
             iid = issue.get("id") or "Lint"
