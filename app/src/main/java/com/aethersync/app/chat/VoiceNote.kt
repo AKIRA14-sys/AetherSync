@@ -168,10 +168,15 @@ class VoicePlayer(bytes: ByteArray) {
 
     init {
         player.setDataSource(object : MediaDataSource() {
-            override fun getAt(offset: Long, buffer: ByteArray): Int {
-                if (offset < 0 || offset >= bytes.size) return -1
-                val len = minOf(buffer.size.toLong(), bytes.size - offset).toInt()
-                System.arraycopy(bytes, offset.toInt(), buffer, 0, len)
+            override fun readAt(
+                position: Long,
+                buffer: ByteArray,
+                offset: Int,
+                size: Int
+            ): Int {
+                if (position < 0 || position >= bytes.size) return -1
+                val len = minOf(size.toLong(), bytes.size - position).toInt()
+                System.arraycopy(bytes, position.toInt(), buffer, offset, len)
                 return len
             }
 

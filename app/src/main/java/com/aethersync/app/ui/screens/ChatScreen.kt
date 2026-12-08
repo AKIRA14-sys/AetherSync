@@ -143,7 +143,6 @@ fun ChatScreen(onBack: () -> Unit) {
     // Disappearing chat: leaving this screen clears everything.
     DisposableEffect(Unit) {
         onDispose {
-            if (recActive) recorder.cancel()
             ChatManager.clearMessages()
             tone?.release()
         }
@@ -239,6 +238,13 @@ fun ChatScreen(onBack: () -> Unit) {
             startRecording()
         } else {
             micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    // Release a live recording if the screen goes away mid-sentence.
+    DisposableEffect(recorder) {
+        onDispose {
+            if (recActive) recorder.cancel()
         }
     }
 
