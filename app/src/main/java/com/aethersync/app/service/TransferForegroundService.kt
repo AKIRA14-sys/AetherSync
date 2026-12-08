@@ -287,7 +287,7 @@ class TransferForegroundService : Service() {
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                 )
                 val notification = NotificationCompat.Builder(context, CHANNEL_ALERTS)
-                    .setSmallIcon(android.R.drawable.stat_sys_message)
+                    .setSmallIcon(android.R.drawable.stat_notify_chat)
                     .setContentTitle("New message")
                     .setContentText("From ${peerName ?: "your friend"} — open SwipeDrop to read")
                     .setPriority(NotificationCompat.PRIORITY_DEFAULT)

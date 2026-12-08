@@ -589,6 +589,8 @@ private fun MessageBubble(
     onReact: (String) -> Unit
 ) {
     val timeFormat = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
+    val density = LocalDensity.current
+    val replyRevealPx = with(density) { 40.dp.toPx() }
     var dragX by remember { mutableStateOf(0f) }
     val animatedX by androidx.compose.animation.core.animateFloatAsState(
         targetValue = dragX,
@@ -630,7 +632,7 @@ private fun MessageBubble(
                     detectTapGestures(onDoubleTap = { onReact(msg.id) })
                 }
         ) {
-            if (!msg.mine && dragX > 40.dp.toPx()) {
+            if (!msg.mine && dragX > replyRevealPx) {
                 Text(
                     text = "↩",
                     fontSize = 16.sp,
