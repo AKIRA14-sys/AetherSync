@@ -56,6 +56,10 @@ def main() -> None:
         print("::error::" + text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
 
     lines = out.splitlines()
+    # Whole log as ONE annotation first — survives even if later, more
+    # granular annotations are capped or deduplicated away.
+    dump = out if len(out) <= 24000 else out[:12000] + "\n...[cut]...\n" + out[-12000:]
+    emit(f"=== FULL LOG ({path.name}, {len(lines)} lines, {path.stat().st_size} bytes) ===\n" + dump)
     emit(f"{path.name}: {len(lines)} lines, {path.stat().st_size} bytes")
 
     # Head of the log (progress banner + any early configuration errors).

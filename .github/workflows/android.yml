@@ -30,9 +30,15 @@ jobs:
         run: |
           set -o pipefail
           set +e
-          ./gradlew testDebugUnitTest --stacktrace | tee test-log.txt
+          free -m > test-log.txt 2>&1
+          ./gradlew testDebugUnitTest --stacktrace | tee -a test-log.txt
           STATUS=$?
           set -e
+          {
+            echo "=== gradle exit code: $STATUS ==="
+            free -m
+            df -h .
+          } >> test-log.txt
           if [ "$STATUS" -ne 0 ]; then
             python3 scripts/extract_ci_failure.py test-log.txt
           fi
