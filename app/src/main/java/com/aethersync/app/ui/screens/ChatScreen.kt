@@ -1,8 +1,29 @@
 package com.aethersync.app.ui.screens
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.media.AudioManager
 import android.media.ToneGenerator
 import android.view.HapticFeedbackConstants
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.IntSize
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -86,6 +107,22 @@ fun ChatScreen(onBack: () -> Unit) {
         runCatching { ToneGenerator(AudioManager.STREAM_NOTIFICATION, 70) }.getOrNull()
     }
 
+    // Stage 8: pocket notifications only fire while this screen is NOT resumed.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            ChatManager.setScreenVisible(event == Lifecycle.Event.ON_RESUME)
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            ChatManager.setScreenVisible(true)
+        }
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            ChatManager.setScreenVisible(false)
+        }
+    }
+
     var viewMode by remember { mutableIntStateOf(0) } // 0 = chat, 1 = game
     var draft by remember { mutableStateOf("") }
 
@@ -122,6 +159,9 @@ fun ChatScreen(onBack: () -> Unit) {
         if (viewMode == 0) ChatManager.markSeen()
     }
 
+    var sketchOpen by remember { mutableStateOf(false) }
+
+    Box(modifier = Modifier.fillMaxSize()) {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -203,7 +243,11 @@ fun ChatScreen(onBack: () -> Unit) {
                         hostView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                     }
                 },
-                onRetry = { ChatManager.retry(it) }
+                onRetry = { ChatManager.retry(it) },
+                canSketch = connected,
+                onOpenSketch = { sketchOpen = true },
+                onReply = { ChatManager.setReplyTo(it) },
+                onReact = { ChatManager.sendReaction(it) }
             )
         } else {
             GameView(
@@ -212,6 +256,20 @@ fun ChatScreen(onBack: () -> Unit) {
                 connected = connected
             )
         }
+    }
+
+    if (sketchOpen) {
+        SketchOverlay(
+            connected = connected,
+            onClose = { sketchOpen = false },
+            onSend = { png ->
+                if (ChatManager.sendImage(png)) {
+                    hostView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    true
+                } else false
+            }
+        )
+    }
     }
 }
 
@@ -226,7 +284,11 @@ private fun ChatView(
     draft: String,
     onDraftChange: (String) -> Unit,
     onSend: () -> Unit,
-    onRetry: (String) -> Unit
+    onRetry: (String) -> Unit,
+    canSketch: Boolean,
+    onOpenSketch: () -> Unit,
+    onReply: (ChatMessage) -> Unit,
+    onReact: (String) -> Unit
 ) {
     val listState = rememberLazyListState()
     val totalItems = chat.messages.size + if (chat.peerTyping) 1 else 0
@@ -250,7 +312,13 @@ private fun ChatView(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             items(chat.messages, key = { it.id }) { msg ->
-                MessageBubble(msg = msg, onRetry = onRetry)
+                MessageBubble(
+                    msg = msg,
+                    peerName = chat.peerName,
+                    onRetry = onRetry,
+                    onReply = onReply,
+                    onReact = onReact
+                )
             }
             if (chat.peerTyping) {
                 item(key = "typing") {
@@ -283,13 +351,77 @@ private fun ChatView(
     }
 
     Spacer(modifier = Modifier.height(8.dp))
-    ComposeCard(
-        draft = draft,
-        onDraftChange = onDraftChange,
-        canSend = connected && draft.isNotBlank(),
-        connected = connected,
-        onSend = onSend
-    )
+
+    // Stage 8: reply-quote chip.
+    chat.replyTo?.let { q ->
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(GlassWhite, RoundedCornerShape(12.dp))
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(text = "↩", fontSize = 15.sp, modifier = Modifier.padding(end = 8.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = if (q.mine) "Replying to your message"
+                    else "Replying to ${(chat.peerName ?: "peer")}",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 11.sp
+                )
+                Text(
+                    text = if (q.imageBytes != null) "✏️ drawing" else q.text,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    fontSize = 13.sp,
+                    maxLines = 1
+                )
+            }
+            Text(
+                text = "✕",
+                color = DangerRed,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .background(DangerRed.copy(alpha = 0.12f), RoundedCornerShape(8.dp))
+                    .clickable { ChatManager.setReplyTo(null) }
+                    .padding(horizontal = 8.dp, vertical = 6.dp)
+            )
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+    }
+
+    // Pencil (sketch pad) + swipe-up compose card share one row.
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(52.dp)
+                .background(
+                    if (canSketch) GlassWhite else GlassWhite.copy(alpha = 0.4f),
+                    RoundedCornerShape(14.dp)
+                )
+                .let { if (canSketch) it.clickable { onOpenSketch() } else it }
+                .padding(6.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = "✏️",
+                fontSize = 20.sp,
+                modifier = Modifier.graphicsLayer { alpha = if (canSketch) 1f else 0.4f }
+            )
+        }
+        Spacer(modifier = Modifier.width(10.dp))
+        ComposeCard(
+            modifier = Modifier.weight(1f),
+            draft = draft,
+            onDraftChange = onDraftChange,
+            canSend = connected && draft.isNotBlank(),
+            connected = connected,
+            onSend = onSend
+        )
+    }
     }
 }
 
@@ -300,6 +432,7 @@ private fun ChatView(
  */
 @Composable
 private fun ComposeCard(
+    modifier: Modifier = Modifier,
     draft: String,
     onDraftChange: (String) -> Unit,
     canSend: Boolean,
@@ -361,7 +494,7 @@ private fun ComposeCard(
     }
 
     Column(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .graphicsLayer {
                 translationY = animatedY
@@ -448,44 +581,167 @@ private fun ComposeCard(
 // ------------------------------------------------------------- message bubble
 
 @Composable
-private fun MessageBubble(msg: ChatMessage, onRetry: (String) -> Unit) {
+private fun MessageBubble(
+    msg: ChatMessage,
+    peerName: String?,
+    onRetry: (String) -> Unit,
+    onReply: (ChatMessage) -> Unit,
+    onReact: (String) -> Unit
+) {
     val timeFormat = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
+    var dragX by remember { mutableStateOf(0f) }
+    val animatedX by androidx.compose.animation.core.animateFloatAsState(
+        targetValue = dragX,
+        animationSpec = androidx.compose.animation.core.spring(
+            dampingRatio = if (dragX != 0f) 1f
+            else androidx.compose.animation.core.Spring.DampingRatioMediumBouncy,
+            stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow
+        ),
+        label = "replyDrag"
+    )
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = if (msg.mine) Arrangement.End else Arrangement.Start
     ) {
-        Column(
-            horizontalAlignment = if (msg.mine) Alignment.End else Alignment.Start,
+        Box(
             modifier = Modifier
-                .widthIn(max = 280.dp)
-                .background(
-                    if (msg.mine) AccentPurple else GlassWhite,
-                    RoundedCornerShape(
-                        topStart = 18.dp,
-                        topEnd = 18.dp,
-                        bottomStart = if (msg.mine) 18.dp else 4.dp,
-                        bottomEnd = if (msg.mine) 4.dp else 18.dp
-                    )
-                )
-                .padding(horizontal = 14.dp, vertical = 10.dp)
+                .graphicsLayer { translationX = animatedX }
+                // Stage 8: swipe RIGHT on a received message to quote-reply.
+                .pointerInput(msg.id, msg.mine) {
+                    if (!msg.mine) {
+                        detectDragGestures(
+                            onDragStart = { dragX = 0f },
+                            onDrag = { change, amount ->
+                                if (amount.x >= 0 && kotlin.math.abs(amount.x) >= kotlin.math.abs(amount.y)) {
+                                    change.consume()
+                                    dragX = (dragX + amount.x).coerceAtMost(160.dp.toPx())
+                                }
+                            },
+                            onDragEnd = {
+                                if (dragX > 80.dp.toPx()) onReply(msg)
+                                dragX = 0f
+                            },
+                            onDragCancel = { dragX = 0f }
+                        )
+                    }
+                }
+                // Stage 8: double-tap throws a live ❤️.
+                .pointerInput(msg.id) {
+                    detectTapGestures(onDoubleTap = { onReact(msg.id) })
+                }
         ) {
-            Text(
-                text = msg.text,
-                color = if (msg.mine) Color.White else MaterialTheme.colorScheme.onSurface,
-                fontSize = 15.sp,
-                lineHeight = 21.sp
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            if (!msg.mine && dragX > 40.dp.toPx()) {
                 Text(
-                    text = timeFormat.format(Date(msg.atMillis)),
-                    fontSize = 10.sp,
-                    color = if (msg.mine) Color.White.copy(alpha = 0.7f)
-                    else MaterialTheme.colorScheme.onSurfaceVariant
+                    text = "↩",
+                    fontSize = 16.sp,
+                    color = AccentCyan,
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .padding(start = 4.dp)
                 )
-                if (msg.mine) {
-                    Spacer(modifier = Modifier.width(6.dp))
-                    TickLabel(tick = msg.tick, onRetry = { onRetry(msg.id) })
+            }
+            Column(
+                horizontalAlignment = if (msg.mine) Alignment.End else Alignment.Start,
+                modifier = Modifier
+                    .widthIn(max = 280.dp)
+                    .background(
+                        if (msg.mine) AccentPurple else GlassWhite,
+                        RoundedCornerShape(
+                            topStart = 18.dp,
+                            topEnd = 18.dp,
+                            bottomStart = if (msg.mine) 18.dp else 4.dp,
+                            bottomEnd = if (msg.mine) 4.dp else 18.dp
+                        )
+                    )
+                    .padding(horizontal = 14.dp, vertical = 10.dp)
+            ) {
+                // Stage 8: reply-quote block inside the bubble.
+                msg.quote?.let { q ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(
+                                if (msg.mine) Color.White.copy(alpha = 0.16f)
+                                else AccentPurple.copy(alpha = 0.14f),
+                                RoundedCornerShape(8.dp)
+                            )
+                            .padding(horizontal = 8.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = if (msg.quoteMine) "You" else (peerName ?: "Peer"),
+                            color = if (msg.mine) AccentCyan else AccentPurple,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = q,
+                            color = if (msg.mine) Color.White.copy(alpha = 0.85f)
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 12.sp,
+                            maxLines = 2
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                }
+
+                // Stage 8: sketch image (decoded off the main thread).
+                msg.imageBytes?.let { bytes ->
+                    var bmp by remember(msg.id) { mutableStateOf<Bitmap?>(null) }
+                    var big by remember(msg.id) { mutableStateOf(false) }
+                    LaunchedEffect(msg.id, bytes) {
+                        bmp = withContext(Dispatchers.IO) {
+                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                        }
+                    }
+                    val image = bmp
+                    if (image != null) {
+                        Image(
+                            bitmap = image.asImageBitmap(),
+                            contentDescription = "Sketch",
+                            modifier = Modifier
+                                .widthIn(max = 240.dp)
+                                .heightIn(max = if (big) 380.dp else 190.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { big = !big },
+                            contentScale = ContentScale.Fit
+                        )
+                    } else {
+                        Text(
+                            text = "✏️ drawing…",
+                            color = if (msg.mine) Color.White else MaterialTheme.colorScheme.onSurface,
+                            fontSize = 14.sp
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                }
+
+                if (msg.text.isNotEmpty()) {
+                    Text(
+                        text = msg.text,
+                        color = if (msg.mine) Color.White else MaterialTheme.colorScheme.onSurface,
+                        fontSize = 15.sp,
+                        lineHeight = 21.sp
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = timeFormat.format(Date(msg.atMillis)),
+                        fontSize = 10.sp,
+                        color = if (msg.mine) Color.White.copy(alpha = 0.7f)
+                        else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (msg.mine) {
+                        Spacer(modifier = Modifier.width(6.dp))
+                        TickLabel(tick = msg.tick, onRetry = { onRetry(msg.id) })
+                    }
+                }
+                if (msg.reacted) {
+                    Text(
+                        text = "❤️",
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
                 }
             }
         }
@@ -652,6 +908,308 @@ private fun BoardCell(
                 'O' -> AccentCyan
                 else -> Color.Transparent
             }
+        )
+    }
+}
+
+// ------------------------------------------------------- stage 8: sketch pad
+
+private data class SketchStroke(val color: Color, val points: List<Offset>)
+
+/**
+ * Full-screen finger-drawing overlay. Swipe-up bar sends the rendered
+ * PNG through [ChatManager.sendImage] (chunked, in-memory — the drawing
+ * never touches disk, honouring the disappearing-chat rule).
+ */
+@Composable
+private fun SketchOverlay(
+    connected: Boolean,
+    onClose: () -> Unit,
+    onSend: (ByteArray) -> Boolean
+) {
+    var strokes by remember { mutableStateOf(emptyList<SketchStroke>()) }
+    var current by remember { mutableStateOf<SketchStroke?>(null) }
+    var inkColor by remember { mutableStateOf(Color.White) }
+    var canvasSize by remember { mutableStateOf(IntSize.Zero) }
+    val palette = listOf(Color.White, AccentPurple, AccentCyan)
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF08080C))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(20.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "✏️ NEW SKETCH",
+                    color = MaterialTheme.colorScheme.onBackground,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Black,
+                    letterSpacing = 1.sp,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = "CLEAR",
+                    color = AccentCyan,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .background(AccentCyan.copy(alpha = 0.12f), RoundedCornerShape(10.dp))
+                        .clickable {
+                            strokes = emptyList()
+                            current = null
+                        }
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "✕",
+                    color = DangerRed,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .background(DangerRed.copy(alpha = 0.14f), RoundedCornerShape(10.dp))
+                        .clickable { onClose() }
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                )
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Canvas(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .background(Color(0xFF0D0D14), RoundedCornerShape(18.dp))
+                    .onSizeChanged { canvasSize = it }
+                    .pointerInput(inkColor) {
+                        detectDragGestures(
+                            onDragStart = { start ->
+                                current = SketchStroke(inkColor, listOf(start))
+                            },
+                            onDrag = { change, _ ->
+                                change.consume()
+                                val pos = change.position
+                                current = current?.let { st ->
+                                    st.copy(points = st.points + pos)
+                                }
+                            },
+                            onDragEnd = {
+                                current?.let { strokes = strokes + it }
+                                current = null
+                            },
+                            onDragCancel = { current = null }
+                        )
+                    }
+            ) {
+                fun paintStroke(st: SketchStroke) {
+                    val pts = st.points
+                    if (pts.isEmpty()) return
+                    val path = Path().apply {
+                        moveTo(pts.first().x, pts.first().y)
+                        if (pts.size == 1) {
+                            lineTo(pts.first().x + 0.5f, pts.first().y + 0.5f)
+                        } else {
+                            for (i in 1 until pts.size) lineTo(pts[i].x, pts[i].y)
+                        }
+                    }
+                    drawPath(
+                        path = path,
+                        color = st.color,
+                        style = Stroke(
+                            width = 7f,
+                            cap = StrokeCap.Round,
+                            join = StrokeJoin.Round
+                        )
+                    )
+                }
+                strokes.forEach { paintStroke(it) }
+                current?.let { paintStroke(it) }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                palette.forEach { c ->
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .padding(3.dp)
+                            .background(c, RoundedCornerShape(17.dp))
+                            .let {
+                                if (inkColor == c) {
+                                    it.background(
+                                        AccentCyan.copy(alpha = 0.35f),
+                                        RoundedCornerShape(17.dp)
+                                    )
+                                } else it
+                            }
+                            .clickable { inkColor = c },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (inkColor == c) {
+                            Text(text = "●", color = Color(0xFF08080C), fontSize = 10.sp)
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            SwipeUpBar(
+                text = if (!connected) "NOT CONNECTED"
+                else if (strokes.isEmpty() && current == null) "DRAW SOMETHING, THEN SWIPE UP ↑"
+                else "SWIPE UP TO SEND DRAWING ↑",
+                enabled = connected && (strokes.isNotEmpty() || current != null),
+                onSend = {
+                    val size = canvasSize
+                    if (size.width <= 0 || size.height <= 0) return@SwipeUpBar
+                    val bmp = Bitmap.createBitmap(
+                        size.width, size.height, Bitmap.Config.ARGB_8888
+                    )
+                    val cv = android.graphics.Canvas(bmp)
+                    cv.drawColor(android.graphics.Color.rgb(13, 13, 20))
+                    val paint = android.graphics.Paint().apply {
+                        style = android.graphics.Paint.Style.STROKE
+                        strokeWidth = 7f
+                        strokeCap = android.graphics.Paint.Cap.ROUND
+                        strokeJoin = android.graphics.Paint.Join.ROUND
+                        isAntiAlias = true
+                    }
+                    for (st in strokes + listOfNotNull(current)) {
+                        paint.color = st.color.toArgb()
+                        val pts = st.points
+                        if (pts.isEmpty()) continue
+                        val path = android.graphics.Path()
+                        path.moveTo(pts[0].x, pts[0].y)
+                        if (pts.size == 1) {
+                            path.lineTo(pts[0].x + 0.5f, pts[0].y + 0.5f)
+                        } else {
+                            for (i in 1 until pts.size) path.lineTo(pts[i].x, pts[i].y)
+                        }
+                        cv.drawPath(path, paint)
+                    }
+                    var out = java.io.ByteArrayOutputStream()
+                    bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                    if (out.size() > ChatManager.MAX_IMG_BYTES) {
+                        // Extremely dense scribble: fall back to JPEG.
+                        out = java.io.ByteArrayOutputStream()
+                        bmp.compress(Bitmap.CompressFormat.JPEG, 75, out)
+                    }
+                    bmp.recycle()
+                    if (out.size() > ChatManager.MAX_IMG_BYTES) return@SwipeUpBar
+                    if (onSend(out.toByteArray())) {
+                        strokes = emptyList()
+                        current = null
+                        onClose()
+                    }
+                }
+            )
+        }
+    }
+}
+
+/** Small swipe-up-to-send bar (sketch overlay) — same gesture as chat. */
+@Composable
+private fun SwipeUpBar(text: String, enabled: Boolean, onSend: () -> Unit) {
+    val density = LocalDensity.current
+    val thresholdPx = with(density) { 110.dp.toPx() }
+    var dragging by remember { mutableStateOf(false) }
+    var rawY by remember { mutableStateOf(0f) }
+    var flying by remember { mutableStateOf(false) }
+    val animatedY by androidx.compose.animation.core.animateFloatAsState(
+        targetValue = when {
+            flying -> -with(density) { 140.dp.toPx() }
+            dragging -> rawY
+            else -> 0f
+        },
+        animationSpec = androidx.compose.animation.core.spring(
+            dampingRatio = if (dragging) 1f
+            else androidx.compose.animation.core.Spring.DampingRatioMediumBouncy,
+            stiffness = if (dragging) androidx.compose.animation.core.Spring.StiffnessMediumLow
+            else androidx.compose.animation.core.Spring.StiffnessMedium
+        ),
+        label = "barSwipe"
+    )
+    LaunchedEffect(flying) {
+        if (flying) {
+            onSend()
+            delay(300)
+            flying = false
+            rawY = 0f
+        }
+    }
+    val transition = rememberInfiniteTransition(label = "barHint")
+    val hintAlpha by transition.animateFloat(
+        initialValue = 0.45f,
+        targetValue = 1f,
+        animationSpec = androidx.compose.animation.core.infiniteRepeatable(
+            androidx.compose.animation.core.tween(900),
+            androidx.compose.animation.core.RepeatMode.Reverse
+        ),
+        label = "barHintAlpha"
+    )
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .graphicsLayer {
+                translationY = animatedY
+                alpha = 1f - (-animatedY / thresholdPx).coerceIn(0f, 1f) * 0.2f
+            }
+            .pointerInput(enabled) {
+                detectDragGestures(
+                    onDragStart = { dragging = true },
+                    onDragEnd = {
+                        dragging = false
+                        if (rawY < -thresholdPx && enabled && !flying) {
+                            flying = true
+                        } else {
+                            rawY = 0f
+                        }
+                    },
+                    onDragCancel = {
+                        dragging = false
+                        rawY = 0f
+                    },
+                    onDrag = { change, amount ->
+                        if (kotlin.math.abs(amount.x) <= kotlin.math.abs(amount.y)) {
+                            change.consume()
+                            rawY = (rawY + amount.y).coerceAtMost(0f)
+                        }
+                    }
+                )
+            }
+            .background(
+                if (enabled) AccentPurple.copy(alpha = 0.18f) else GlassWhite,
+                RoundedCornerShape(14.dp)
+            )
+            .padding(vertical = 14.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = text,
+            color = when {
+                !enabled && text.startsWith("NOT") -> DangerRed
+                enabled -> AccentCyan
+                else -> MaterialTheme.colorScheme.onSurfaceVariant
+            },
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 1.sp,
+            modifier = Modifier.graphicsLayer { alpha = if (enabled) hintAlpha else 0.9f }
         )
     }
 }

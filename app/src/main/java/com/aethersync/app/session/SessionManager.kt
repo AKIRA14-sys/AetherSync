@@ -366,7 +366,10 @@ object SessionManager : PeerLink.Listener {
                 } else false
             },
             isHost = _state.value.role == SessionRole.HOST,
-            peerName = peerName
+            peerName = peerName,
+            onIncoming = {
+                TransferForegroundService.notifyNewMessage(context, peerName)
+            }
         )
         coordinator = TransferCoordinator(
             peerName = peerName,
