@@ -31,6 +31,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import com.aethersync.app.model.SelectedFile
 import com.aethersync.app.session.SessionManager
+import com.aethersync.app.ui.screens.ChatScreen
 import com.aethersync.app.ui.screens.GalleryScreen
 import com.aethersync.app.ui.screens.HomeScreen
 import com.aethersync.app.ui.screens.ReceiveScreen
@@ -131,8 +132,12 @@ fun SwipeDropApp() {
                         HomeScreen(
                             onSend = { navController.navigate("send") },
                             onReceive = { navController.navigate("receive") },
+                            onChat = { navController.navigate("chat") },
                             onSettings = { navController.navigate("settings") }
                         )
+                    }
+                    composable("chat") {
+                        ChatScreen(onBack = { navController.popBackStack() })
                     }
                     composable("send") {
                         SendScreen(
@@ -182,7 +187,8 @@ fun SwipeDropApp() {
                     composable("session") {
                         SessionScreen(
                             onBack = { navController.popBackStack() },
-                            onPickFiles = { navController.navigate("send") }
+                            onPickFiles = { navController.navigate("send") },
+                            onChat = { navController.navigate("chat") }
                         )
                     }
                     composable("settings") {

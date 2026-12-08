@@ -3,6 +3,7 @@ package com.aethersync.app.session
 import android.content.Context
 import android.net.wifi.p2p.WifiP2pDevice
 import android.provider.Settings
+import com.aethersync.app.chat.ChatManager
 import com.aethersync.app.model.PeerInfo
 import com.aethersync.app.model.SessionPhase
 import com.aethersync.app.model.SessionRole
@@ -355,6 +356,18 @@ object SessionManager : PeerLink.Listener {
         connectWatchJob?.cancel()
         startExpiryWatch()
         TransferForegroundService.start(context)
+        // Stage 7: chat + Tic-Tac-Toe ride the same encrypted pipe.
+        ChatManager.attach(
+            sendControl = { msg ->
+                val link = activeLink.get()
+                if (link != null && !link.closed) {
+                    link.sendControl(msg)
+                    true
+                } else false
+            },
+            isHost = _state.value.role == SessionRole.HOST,
+            peerName = peerName
+        )
         coordinator = TransferCoordinator(
             peerName = peerName,
             sendControl = { msg -> activeLink.get()?.sendControl(msg) },
@@ -378,11 +391,13 @@ object SessionManager : PeerLink.Listener {
         expiryJob?.cancel()
         coordinator?.close()
         coordinator = null
+        ChatManager.detach()
         activeLink.set(null)
         teardownToIdle()
     }
 
     override fun onControl(message: ControlMessage) {
+        if (ChatManager.onControl(message)) return
         coordinator?.onControl(message)
     }
 
@@ -453,6 +468,7 @@ object SessionManager : PeerLink.Listener {
     private fun teardownToIdle() {
         coordinator?.close()
         coordinator = null
+        ChatManager.detach()
         stopDiscoveryLoop()
         connectWatchJob?.cancel()
         expiryJob?.cancel()
