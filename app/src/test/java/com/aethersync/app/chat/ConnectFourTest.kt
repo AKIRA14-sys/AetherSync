@@ -54,15 +54,27 @@ class ConnectFourTest {
     @Test
     fun `diagonal four-in-a-row wins`() {
         val g = ConnectFour()
-        // Build a rising diagonal for X: (5,0)(4,1)(3,2)(2,3) with O filling under.
+        // Rising diagonal X at (5,0)(4,1)(3,2)(2,3). Gravity means O must
+        // pre-fill col1×1, col2×2, col3×3 so X's discs land on the diagonal;
+        // X wastes three drops in col6 to keep the turns alternating.
         val seq = listOf(
-            0 to true, 1 to false,  // X(5,0) O(5,1)
-            1 to true, 2 to false,  // X(4,1) O(5,2)
-            2 to true, 3 to false,  // X(3,2) O(5,3)
+            0 to true,  1 to false, // X(5,0) · O(5,1)
+            1 to true,  2 to false, // X(4,1) · O(5,2)
+            6 to true,  2 to false, // filler · O(4,2)
+            2 to true,  3 to false, // X(3,2) · O(5,3)
+            6 to true,  3 to false, // filler · O(4,3)
+            6 to true,  3 to false, // filler · O(3,3)
             3 to true               // X(2,3) → diagonal complete
         )
-        for ((col, host) in seq) assertTrue(g.drop(col, byHost = host))
+        for ((col, host) in seq) {
+            assertTrue("drop col=$col host=$host", g.drop(col, byHost = host))
+        }
         assertEquals('X', g.winner())
+        // Engine scans top-down, so the line starts at the highest cell.
+        assertEquals(
+            listOf(2 * 7 + 3, 3 * 7 + 2, 4 * 7 + 1, 5 * 7 + 0),
+            g.winningLine()?.toList()
+        )
     }
 
     @Test
