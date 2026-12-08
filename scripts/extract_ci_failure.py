@@ -55,7 +55,28 @@ def main() -> None:
         # the annotation command protocol.
         print("::error::" + text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
 
-    emit(f"Gradle failed — full tail of {path.name} follows the errors below")
+    lines = out.splitlines()
+    # Whole log as ONE annotation first — survives even if later, more
+    # granular annotations are capped or deduplicated away.
+    dump = out if len(out) <= 24000 else out[:12000] + "\n...[cut]...\n" + out[-12000:]
+    emit(f"=== FULL LOG ({path.name}, {len(lines)} lines, {path.stat().st_size} bytes) ===\n" + dump)
+    emit(f"{path.name}: {len(lines)} lines, {path.stat().st_size} bytes")
+
+    # Head of the log (progress banner + any early configuration errors).
+    for ln in [x for x in lines if x.strip()][:30]:
+        emit("HEAD| " + ln.strip()[:500])
+
+    # Anything diagnostic anywhere in the log.
+    import re as _re_anywhere
+    diag = [
+        x for x in lines
+        if _re_anywhere.search(
+            r"^e: |^w: .*error|Exception|What went wrong|Caused by|FAILURE|Kotlin compile|OutOfMemory|error:",
+            x,
+        )
+    ]
+    for ln in diag[:50]:
+        emit("DIAG| " + ln.strip()[:500])
 
     # 1. Kotlin compile errors (e: lines)
     errors = [ln for ln in out.splitlines() if ln.startswith("e: ")]
@@ -101,14 +122,11 @@ def main() -> None:
 
     # 4. Tail of the log (always — catches "What went wrong" variants and
     #    lint summaries that do not match the patterns above).
-    import re as _re
+    # Raw tail: always show it so unusual failures (compiler crashes,
+    # OOM, configuration errors) are diagnosable even without e: lines.
     tail = [ln for ln in lines if ln.strip()][-40:]
-    interesting = [
-        ln for ln in tail
-        if _re.search(r"error|failed|what went wrong|lint found|see the report", ln, _re.I)
-    ]
-    for ln in interesting[:12]:
-        emit(ln.strip())
+    for ln in tail:
+        emit(ln.strip()[:500])
 
     # 5. Android lint details live in the XML report, not the console.
     emitLintReports(emit)

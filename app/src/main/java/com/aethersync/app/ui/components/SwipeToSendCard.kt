@@ -125,9 +125,13 @@ fun SwipeToSendCard(
                         rawY = 0f
                     },
                     onDrag = { change, amount ->
-                        change.consume()
-                        // Only upward movement accumulates.
-                        rawY = (rawY + amount.y).coerceAtMost(0f)
+                        // Vertical intent drives the send gesture; horizontal
+                        // intent is left unconsumed so the Send-page carousel
+                        // pager underneath can scroll between files.
+                        if (kotlin.math.abs(amount.x) <= kotlin.math.abs(amount.y)) {
+                            change.consume()
+                            rawY = (rawY + amount.y).coerceAtMost(0f)
+                        }
                     }
                 )
             }

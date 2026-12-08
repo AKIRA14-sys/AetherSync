@@ -30,9 +30,15 @@ jobs:
         run: |
           set -o pipefail
           set +e
-          ./gradlew testDebugUnitTest --stacktrace | tee test-log.txt
+          free -m > test-log.txt 2>&1
+          ./gradlew -Dkotlin.compiler.execution.strategy=in-process testDebugUnitTest --stacktrace 2>&1 | tee -a test-log.txt
           STATUS=$?
           set -e
+          {
+            echo "=== gradle exit code: $STATUS ==="
+            free -m
+            df -h .
+          } >> test-log.txt
           if [ "$STATUS" -ne 0 ]; then
             python3 scripts/extract_ci_failure.py test-log.txt
           fi
@@ -43,7 +49,7 @@ jobs:
         run: |
           set -o pipefail
           set +e
-          ./gradlew lintDebug --stacktrace | tee lint-log.txt
+          ./gradlew -Dkotlin.compiler.execution.strategy=in-process lintDebug --stacktrace 2>&1 | tee lint-log.txt
           STATUS=$?
           set -e
           if [ "$STATUS" -ne 0 ]; then
@@ -56,7 +62,7 @@ jobs:
         run: |
           set -o pipefail
           set +e
-          ./gradlew assembleDebug --stacktrace | tee build-log.txt
+          ./gradlew -Dkotlin.compiler.execution.strategy=in-process assembleDebug --stacktrace 2>&1 | tee build-log.txt
           STATUS=$?
           set -e
           if [ "$STATUS" -ne 0 ]; then
