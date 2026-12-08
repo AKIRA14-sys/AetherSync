@@ -242,7 +242,7 @@ private fun ThumbnailCell(
                     .align(Alignment.BottomEnd)
                     .padding(6.dp)
                     .background(
-                        MaterialTheme.colorScheme.scrim.copy(alpha = 0.55f),
+                        androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.55f),
                         RoundedCornerShape(6.dp)
                     )
                     .padding(horizontal = 6.dp, vertical = 2.dp),
@@ -284,7 +284,7 @@ private fun PreviewOverlay(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.94f))
+            .background(androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.94f))
             .padding(20.dp)
     ) {
         Column(modifier = Modifier.fillMaxSize()) {

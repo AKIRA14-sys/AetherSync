@@ -101,14 +101,11 @@ def main() -> None:
 
     # 4. Tail of the log (always — catches "What went wrong" variants and
     #    lint summaries that do not match the patterns above).
-    import re as _re
+    # Raw tail: always show it so unusual failures (compiler crashes,
+    # OOM, configuration errors) are diagnosable even without e: lines.
     tail = [ln for ln in lines if ln.strip()][-40:]
-    interesting = [
-        ln for ln in tail
-        if _re.search(r"error|failed|what went wrong|lint found|see the report", ln, _re.I)
-    ]
-    for ln in interesting[:12]:
-        emit(ln.strip())
+    for ln in tail:
+        emit(ln.strip()[:500])
 
     # 5. Android lint details live in the XML report, not the console.
     emitLintReports(emit)
