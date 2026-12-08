@@ -89,7 +89,11 @@ fun ReceiveScreen(
     val discoveryPermissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
     } else {
-        arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        // Android 12-: FINE must be requested together with COARSE.
+        arrayOf(
+            Manifest.permission.ACCESS_COARSE_LOCATION,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        )
     }
 
     var pendingAction by remember { mutableStateOf<(() -> Unit)?>(null) }

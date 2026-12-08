@@ -7,7 +7,11 @@
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
 
-    <!-- Wi-Fi Direct peer discovery: location is required up to Android 12 -->
+    <!-- Wi-Fi Direct peer discovery: location is required up to Android 12.
+         FINE must be requested together with COARSE (CoarseFineLocation). -->
+    <uses-permission
+        android:name="android.permission.ACCESS_COARSE_LOCATION"
+        android:maxSdkVersion="32" />
     <uses-permission
         android:name="android.permission.ACCESS_FINE_LOCATION"
         android:maxSdkVersion="32" />
