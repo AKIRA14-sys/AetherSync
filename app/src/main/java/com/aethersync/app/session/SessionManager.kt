@@ -401,9 +401,11 @@ object SessionManager : PeerLink.Listener {
         if (suggestion == null && netId == null) return
         try {
             val wm = wifiManager
-            if (suggestion != null) {
+            if (suggestion != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 // Remove the exact object we added — no getNetworkSuggestions
                 // (that getter is API 30; this path must work on API 29 too).
+                // The SDK guard is redundant at runtime (suggestions only
+                // exist on Q+) but required for lint under minSdk 26.
                 wm.removeNetworkSuggestions(listOf(suggestion))
             }
             if (netId != null) {
