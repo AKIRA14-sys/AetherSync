@@ -30,7 +30,7 @@ import com.aethersync.app.ui.components.ScreenHeader
 import com.aethersync.app.ui.theme.AccentPurple
 
 @Composable
-fun SettingsScreen(onBack: () -> Unit) {
+fun SettingsScreen(onBack: () -> Unit, onHowItWorks: () -> Unit) {
     val sessionState by SessionManager.state.collectAsState()
     var nameDraft by remember(sessionState.deviceName) { mutableStateOf(sessionState.deviceName) }
 
@@ -74,6 +74,31 @@ fun SettingsScreen(onBack: () -> Unit) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Caption(
                     text = "Shown to the other device during pairing.",
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        GlassPanel(modifier = Modifier.fillMaxWidth()) {
+            Column {
+                Text(
+                    text = "HELP",
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.Black,
+                    fontSize = 13.sp,
+                    letterSpacing = 1.5.sp
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                FuturisticButton(
+                    text = "HOW IT WORKS",
+                    color = AccentPurple,
+                    onClick = onHowItWorks
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Caption(
+                    text = "Re-watch the 3-step guide to sharing between two phones.",
                     modifier = Modifier.fillMaxWidth()
                 )
             }
