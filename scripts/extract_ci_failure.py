@@ -55,6 +55,7 @@ def main() -> None:
         # the annotation command protocol.
         print("::error::" + text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
 
+    lines = out.splitlines()
     emit(f"{path.name}: {len(lines)} lines, {path.stat().st_size} bytes")
 
     # Head of the log (progress banner + any early configuration errors).
