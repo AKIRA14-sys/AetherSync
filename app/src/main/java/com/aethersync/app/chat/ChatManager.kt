@@ -2,7 +2,13 @@ package com.aethersync.app.chat
 
 import com.aethersync.app.protocol.ControlMessage
 import java.util.UUID
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -67,7 +73,26 @@ data class ChatUiState(
     val rpsGuestPick: Char? = null,
     val rpsMatchOver: Boolean = false,
     /** 'H' / 'G' / 'D' once both picks are in, else null. */
-    val rpsResult: Char? = null
+    val rpsResult: Char? = null,
+    // ---- Reaction duel (stage 10) ----
+    val duelPhase: String = "idle", // idle | wait | done
+    val duelWaitMs: Int = 0,
+    /** Local epoch ms when the TAP zone arms (both sides arm locally). */
+    val duelGoAt: Long = 0L,
+    val duelMyMs: Int? = null,
+    val duelMyDone: Boolean = false,
+    val duelGuestDone: Boolean = false,
+    /** "" until decided: "host" / "guest" / "none". */
+    val duelResult: String = "",
+    val duelHostWins: Int = 0,
+    val duelGuestWins: Int = 0,
+    // ---- Hangman (stage 10) ----
+    val hmIdx: Int = -1,
+    val hmGuesses: String = "",
+    val hmWrong: Int = 0,
+    val hmOver: Boolean = false,
+    val hmSolved: Int = 0,
+    val hmHanged: Int = 0
 )
 
 /**
@@ -85,7 +110,7 @@ data class ChatUiState(
 object ChatManager {
 
     const val MAX_TEXT = 2000
-    val GAME_KINDS = setOf("ttt", "c4", "rps")
+    val GAME_KINDS = setOf("ttt", "c4", "rps", "duel", "hm")
     /** Stage 8 sketch limits: PNG chunks ride the 16 KiB control line
      *  (the codec base64s once, we base64 the chunk once → 8 KiB raw). */
     const val IMG_CHUNK = 8 * 1024
@@ -101,7 +126,14 @@ object ChatManager {
     private var game: TicTacToeGame? = null
     private var c4Game: ConnectFour? = null
     private var rpsGame: RpsGame? = null
+    private var hmGame: HangmanGame? = null
     private val gameLock = Any()
+
+    // Stage 10 duel bookkeeping (guarded by gameLock) + deadline timer.
+    private var duelGuestMs: Int? = null
+    private var duelTimedOut = false
+    private var duelTimeoutJob: Job? = null
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val seenSent: MutableSet<String> =
         java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     @Volatile private var lastTypingSent = false
@@ -123,6 +155,11 @@ object ChatManager {
         sendPipe = sendControl
         this.onIncoming = onIncoming
         synchronized(gameLock) {
+            duelTimeoutJob?.cancel()
+            duelTimeoutJob = null
+            duelGuestMs = null
+            duelTimedOut = false
+            hmGame = null
             game = TicTacToeGame(hostIsX = isHost)
             c4Game = ConnectFour()
             rpsGame = RpsGame()
@@ -148,6 +185,11 @@ object ChatManager {
         sendPipe = null
         onIncoming = null
         synchronized(gameLock) {
+            duelTimeoutJob?.cancel()
+            duelTimeoutJob = null
+            duelGuestMs = null
+            duelTimedOut = false
+            hmGame = null
             game = null
             c4Game = null
             rpsGame = null
@@ -414,6 +456,204 @@ object ChatManager {
 
     private fun rpsRoundNow(): Int = _state.value.rpsRound
 
+    // ------------------------------------------------- stage 10: duel
+
+    /**
+     * Start a reaction round. The HOST generates the random delay and
+     * broadcasts it; both phones arm their local clocks on receipt and
+     * the host alone referees (smallest elapsed time wins; a 5 s silence
+     * after arming counts as "too slow").
+     */
+    fun duelBegin() {
+        if (!_state.value.connected) return
+        if (_state.value.duelPhase == "wait") return
+        if (_state.value.isHost) {
+            startDuel()
+        } else {
+            emit(ControlMessage("DUEL_BEGIN"))
+        }
+    }
+
+    private fun startDuel() {
+        var wait = 0
+        synchronized(gameLock) {
+            wait = 1500 + (Math.random() * 3000).toInt()
+            duelGuestMs = null
+            duelTimedOut = false
+            duelTimeoutJob?.cancel()
+            val goAt = System.currentTimeMillis() + wait
+            _state.update {
+                it.copy(
+                    duelPhase = "wait", duelWaitMs = wait, duelGoAt = goAt,
+                    duelMyMs = null, duelMyDone = false, duelGuestDone = false,
+                    duelResult = ""
+                )
+            }
+            val armedAt = goAt
+            duelTimeoutJob = scope.launch {
+                delay(wait.toLong() + 5_000L)
+                synchronized(gameLock) {
+                    if (_state.value.duelPhase == "wait" &&
+                        _state.value.duelGoAt == armedAt
+                    ) {
+                        duelTimedOut = true
+                        decideDuelLocked()
+                    }
+                }
+            }
+        }
+        emit(ControlMessage("DUEL_START", mapOf("wait" to wait.toString())))
+    }
+
+    /** The big TAP zone was pressed. */
+    fun duelTap() {
+        var tapMs: Int? = null
+        synchronized(gameLock) {
+            val st = _state.value
+            if (st.duelPhase != "wait" || st.duelMyDone || !st.connected) return
+            val now = System.currentTimeMillis()
+            if (now < st.duelGoAt) return
+            val ms = (now - st.duelGoAt).toInt()
+            _state.update { it.copy(duelMyMs = ms, duelMyDone = true) }
+            if (!st.isHost) {
+                tapMs = ms
+            } else {
+                // Host: the guest's tap may already be waiting — decide now.
+                decideDuelLocked()
+            }
+        }
+        tapMs?.let { emit(ControlMessage("DUEL_TAP", mapOf("ms" to it.toString()))) }
+    }
+
+    /** Host-only arbitration; called under gameLock. */
+    private fun decideDuelLocked() {
+        val st = _state.value
+        if (st.duelPhase != "wait") return
+        val myMs = st.duelMyMs
+        val gMs = duelGuestMs
+        val result = when {
+            myMs != null && gMs != null -> if (myMs <= gMs) "host" else "guest"
+            myMs != null && duelTimedOut -> "host"
+            gMs != null && duelTimedOut -> "guest"
+            duelTimedOut -> "none"
+            else -> return // still waiting for the other side
+        }
+        var hostWins = st.duelHostWins
+        var guestWins = st.duelGuestWins
+        when (result) {
+            "host" -> hostWins++
+            "guest" -> guestWins++
+        }
+        duelTimeoutJob?.cancel()
+        duelTimeoutJob = null
+        _state.update {
+            it.copy(
+                duelPhase = "done", duelResult = result,
+                duelHostWins = hostWins, duelGuestWins = guestWins,
+                duelGuestDone = gMs != null
+            )
+        }
+        emit(ControlMessage("DUEL_RESULT", mapOf("w" to result)))
+    }
+
+    /** Back to idle (scores stay — they reset with the session). */
+    fun duelReset() {
+        synchronized(gameLock) {
+            duelTimeoutJob?.cancel()
+            duelTimeoutJob = null
+            if (_state.value.duelPhase == "idle") return
+            _state.update {
+                it.copy(
+                    duelPhase = "idle", duelResult = "", duelMyMs = null,
+                    duelMyDone = false, duelGuestDone = false,
+                    duelWaitMs = 0, duelGoAt = 0L
+                )
+            }
+        }
+        emit(ControlMessage("DUEL_RESET"))
+    }
+
+    // ------------------------------------------------ stage 10: hangman
+
+    /**
+     * New word: the HOST draws it locally (only the index travels the
+     * wire); guests ask with HM_ASK. Host always picks — documented rule.
+     */
+    fun hmNewWord() {
+        if (!_state.value.connected) return
+        if (_state.value.isHost) {
+            pickHmWord()
+        } else {
+            emit(ControlMessage("HM_ASK"))
+        }
+    }
+
+    private fun pickHmWord() {
+        synchronized(gameLock) {
+            val idx = (Math.random() * WordList.words.size).toInt()
+                .coerceIn(0, WordList.words.size - 1)
+            val g = HangmanGame(WordList.wordAt(idx))
+            hmGame = g
+            _state.update {
+                it.copy(
+                    hmIdx = idx, hmGuesses = "", hmWrong = 0, hmOver = false
+                )
+            }
+        }
+        emit(ControlMessage("HM_NEW", mapOf("i" to _state.value.hmIdx.toString())))
+    }
+
+    /**
+     * Guess a letter. Host applies locally and broadcasts full state;
+     * guest ships the letter and waits for HM_STATE.
+     */
+    fun hmGuess(letter: Char): Boolean {
+        val c = letter.lowercaseChar()
+        var hostApplied = false
+        synchronized(gameLock) {
+            val st = _state.value
+            if (!st.connected || st.hmIdx < 0 || st.hmOver) return false
+            if (st.isHost) {
+                val g = hmGame ?: return false
+                if (!g.guess(c)) return false
+                var solved = st.hmSolved
+                var hanged = st.hmHanged
+                if (g.over) {
+                    if (g.won) solved++ else hanged++
+                }
+                _state.update {
+                    it.copy(
+                        hmGuesses = g.guesses, hmWrong = g.wrong,
+                        hmOver = g.over, hmSolved = solved, hmHanged = hanged
+                    )
+                }
+                hostApplied = true
+            } else if (!WordList.isValidGuess(c, st.hmGuesses)) {
+                return false // guest: validate against what's visible
+            }
+        }
+        if (hostApplied) broadcastHm()
+        else emit(ControlMessage("HM_GUESS", mapOf("c" to c.toString())))
+        return true
+    }
+
+    /** Host pushes the full hangman truth after every change. */
+    private fun broadcastHm() {
+        val st = _state.value
+        emit(
+            ControlMessage(
+                "HM_STATE",
+                mapOf(
+                    "i" to st.hmIdx.toString(),
+                    "g" to st.hmGuesses,
+                    "w" to st.hmWrong.toString(),
+                    "s" to st.hmSolved.toString(),
+                    "h" to st.hmHanged.toString()
+                )
+            )
+        )
+    }
+
     // ------------------------------------------------------------ inbound
 
     /** Returns true when the message was a chat/game type (consumed). */
@@ -519,6 +759,152 @@ object ChatManager {
                             if (it.id == id) it.copy(reacted = on) else it
                         }
                     )
+                }
+                return true
+            }
+
+            "DUEL_BEGIN" -> {
+                synchronized(gameLock) {
+                    if (!_state.value.connected || _state.value.duelPhase == "wait") {
+                        return true
+                    }
+                }
+                startDuel() // only the host ever receives this
+                return true
+            }
+
+            "DUEL_START" -> {
+                val wait = message.intField("wait") ?: return true
+                synchronized(gameLock) {
+                    if (_state.value.duelPhase == "wait") return true // dup
+                    duelGuestMs = null
+                    duelTimedOut = false
+                    val goAt = System.currentTimeMillis() + wait
+                    _state.update {
+                        it.copy(
+                            duelPhase = "wait", duelWaitMs = wait, duelGoAt = goAt,
+                            duelMyMs = null, duelMyDone = false,
+                            duelGuestDone = false, duelResult = ""
+                        )
+                    }
+                }
+                return true
+            }
+
+            "DUEL_TAP" -> {
+                val ms = message.intField("ms") ?: return true
+                synchronized(gameLock) {
+                    val st = _state.value
+                    if (st.duelPhase != "wait" || duelGuestMs != null) return true
+                    duelGuestMs = ms
+                    _state.update { it.copy(duelGuestDone = true) }
+                    decideDuelLocked() // host only ever gets here with the timer
+                }
+                return true
+            }
+
+            "DUEL_RESULT" -> {
+                val w = message.field("w") ?: return true
+                synchronized(gameLock) {
+                    val st = _state.value
+                    if (st.duelPhase != "wait" || w !in listOf("host", "guest", "none")) {
+                        return true
+                    }
+                    var hostWins = st.duelHostWins
+                    var guestWins = st.duelGuestWins
+                    when (w) {
+                        "host" -> hostWins++
+                        "guest" -> guestWins++
+                    }
+                    _state.update {
+                        it.copy(
+                            duelPhase = "done", duelResult = w,
+                            duelHostWins = hostWins, duelGuestWins = guestWins
+                        )
+                    }
+                }
+                return true
+            }
+
+            "DUEL_RESET" -> {
+                synchronized(gameLock) {
+                    duelTimeoutJob?.cancel()
+                    duelTimeoutJob = null
+                    _state.update {
+                        it.copy(
+                            duelPhase = "idle", duelResult = "", duelMyMs = null,
+                            duelMyDone = false, duelGuestDone = false,
+                            duelWaitMs = 0, duelGoAt = 0L
+                        )
+                    }
+                }
+                return true
+            }
+
+            "HM_ASK" -> {
+                synchronized(gameLock) {
+                    if (!_state.value.connected || !_state.value.isHost) return true
+                }
+                pickHmWord()
+                return true
+            }
+
+            "HM_NEW" -> {
+                val idx = message.intField("i") ?: return true
+                synchronized(gameLock) {
+                    if (idx !in WordList.words.indices) return true
+                    hmGame = if (_state.value.isHost) HangmanGame(WordList.wordAt(idx)) else null
+                    _state.update {
+                        it.copy(hmIdx = idx, hmGuesses = "", hmWrong = 0, hmOver = false)
+                    }
+                }
+                return true
+            }
+
+            "HM_GUESS" -> {
+                val c = message.field("c")?.firstOrNull() ?: return true
+                synchronized(gameLock) {
+                    val st = _state.value
+                    if (!st.isHost || st.hmIdx < 0 || st.hmOver) return true
+                    val g = hmGame ?: return true
+                    if (!g.guess(c)) return true
+                    var solved = st.hmSolved
+                    var hanged = st.hmHanged
+                    if (g.over) {
+                        if (g.won) solved++ else hanged++
+                    }
+                    _state.update {
+                        it.copy(
+                            hmGuesses = g.guesses, hmWrong = g.wrong,
+                            hmOver = g.over, hmSolved = solved, hmHanged = hanged
+                        )
+                    }
+                    broadcastHm()
+                }
+                return true
+            }
+
+            "HM_STATE" -> {
+                val idx = message.intField("i") ?: return true
+                val guesses = message.field("g") ?: return true
+                val wrong = message.intField("w") ?: return true
+                val solved = message.intField("s") ?: return true
+                val hanged = message.intField("h") ?: return true
+                synchronized(gameLock) {
+                    if (idx !in WordList.words.indices) return true
+                    val word = WordList.wordAt(idx)
+                    val over = wrong >= WordList.MAX_WRONG ||
+                        !WordList.mask(word, guesses).contains('_')
+                    _state.update {
+                        it.copy(
+                            hmIdx = idx,
+                            hmGuesses = guesses.filter { ch -> ch in 'a'..'z' },
+                            hmWrong = wrong.coerceIn(0, WordList.MAX_WRONG),
+                            hmOver = over,
+                            hmSolved = solved,
+                            hmHanged = hanged
+                        )
+                    }
                 }
                 return true
             }
