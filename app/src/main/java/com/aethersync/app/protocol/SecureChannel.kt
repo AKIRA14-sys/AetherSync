@@ -129,7 +129,9 @@ class SecureChannel private constructor(
             val input = DataInputStream(BufferedInputStream(socket.getInputStream()))
             val output = DataOutputStream(BufferedOutputStream(socket.getOutputStream()))
 
-            val keyPair = KeyPairGenerator.getInstance("ECDH").apply {
+            // "EC" is the portable KeyPairGenerator name: Android also
+            // accepts "ECDH" but the JDK does not (NoSuchAlgorithmException).
+            val keyPair = KeyPairGenerator.getInstance("EC").apply {
                 initialize(ECGenParameterSpec("secp256r1"))
             }.generateKeyPair()
             val nonce = ByteArray(16).also { random.nextBytes(it) }
@@ -216,7 +218,7 @@ class SecureChannel private constructor(
                 }
             }
 
-            val peerKey = java.security.KeyFactory.getInstance("ECDH")
+            val peerKey = java.security.KeyFactory.getInstance("EC")
                 .generatePublic(java.security.spec.X509EncodedKeySpec(peerPublicBytes))
             // Android's KeyAgreement has no doFinal(Key): use doPhase + generateSecret.
             val agreementBytes = KeyAgreement.getInstance("ECDH").run {
