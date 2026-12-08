@@ -243,6 +243,71 @@ class ChatManagerTest {
         assertTrue(ChatManager.state.value.messages.isEmpty())
     }
 
+    // --------------------------------------------------- stage 10: duel/hm
+
+    @Test
+    fun `host duelBegin arms a random-delay DUEL_START`() {
+        attach(host = true)
+        ChatManager.duelBegin()
+        val start = last("DUEL_START")!!
+        val wait = start.intField("wait")!!
+        assertTrue(wait in 1500..4500)
+        assertEquals("wait", ChatManager.state.value.duelPhase)
+        assertEquals(wait, ChatManager.state.value.duelWaitMs)
+        // A second begin while armed must not restart or re-emit.
+        ChatManager.duelBegin()
+        assertEquals(1, sent.count { it.type == "DUEL_START" })
+    }
+
+    @Test
+    fun `guest duelBegin asks the host instead of starting`() {
+        attach(host = false)
+        ChatManager.duelBegin()
+        assertEquals("DUEL_BEGIN", last("DUEL_BEGIN")!!.type)
+        assertEquals("idle", ChatManager.state.value.duelPhase)
+    }
+
+    @Test
+    fun `host hangman guess applies locally and broadcasts full state`() {
+        attach(host = true)
+        ChatManager.hmNewWord()
+        val idx = last("HM_NEW")!!.intField("i")!!
+        assertEquals(idx, ChatManager.state.value.hmIdx)
+        sent.clear()
+        assertTrue(ChatManager.hmGuess('z')) // whatever the word is, z may or may not land
+        val state = last("HM_STATE")!!
+        assertEquals(idx.toString(), state.field("i"))
+        assertEquals(ChatManager.state.value.hmWrong.toString(), state.field("w"))
+        assertEquals(ChatManager.state.value.hmGuesses, state.field("g"))
+    }
+
+    @Test
+    fun `guest hangman guess ships the letter only`() {
+        attach(host = false)
+        receive(
+            ControlMessage(
+                "HM_NEW",
+                mapOf("i" to "0") // "android"
+            )
+        )
+        assertTrue(ChatManager.hmGuess('a'))
+        val guess = last("HM_GUESS")!!
+        assertEquals("a", guess.field("c"))
+        assertTrue(last("HM_STATE") == null) // guest never broadcasts
+    }
+
+    @Test
+    fun `game picker accepts the stage-10 kinds`() {
+        attach()
+        ChatManager.setGameKind("duel")
+        assertEquals("duel", ChatManager.state.value.gameKind)
+        assertEquals("GAME_KIND", last("GAME_KIND")!!.type)
+        ChatManager.setGameKind("nope")
+        assertEquals("duel", ChatManager.state.value.gameKind) // rejected
+        receive(ControlMessage("GAME_KIND", mapOf("k" to "hm")))
+        assertEquals("hm", ChatManager.state.value.gameKind)
+    }
+
     // ------------------------------------------------------------ lifecycle
 
     @Test

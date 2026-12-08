@@ -68,6 +68,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aethersync.app.chat.ChatManager
@@ -75,6 +76,7 @@ import com.aethersync.app.chat.ChatMessage
 import com.aethersync.app.chat.ChatTick
 import com.aethersync.app.chat.ChatUiState
 import com.aethersync.app.chat.RpsGame
+import com.aethersync.app.chat.WordList
 import com.aethersync.app.model.SessionPhase
 import com.aethersync.app.session.SessionManager
 import com.aethersync.app.ui.components.Caption
@@ -82,6 +84,8 @@ import com.aethersync.app.ui.components.FuturisticButton
 import com.aethersync.app.ui.components.GlassPanel
 import com.aethersync.app.ui.components.ScreenHeader
 import com.aethersync.app.ui.theme.AccentCyan
+import com.aethersync.app.ui.theme.AccentPink
+import com.aethersync.app.ui.theme.TextSecondary
 import com.aethersync.app.ui.theme.AccentPurple
 import com.aethersync.app.ui.theme.DangerRed
 import com.aethersync.app.ui.theme.GlassWhite
@@ -255,6 +259,7 @@ fun ChatScreen(onBack: () -> Unit) {
                 modifier = Modifier.weight(1f),
                 chat = chat,
                 connected = connected,
+                now = now,
                 onPickGame = { ChatManager.setGameKind(it) }
             )
         }
@@ -794,29 +799,26 @@ private fun GameView(
     modifier: Modifier,
     chat: ChatUiState,
     connected: Boolean,
+    now: Long,
     onPickGame: (String) -> Unit
 ) {
     Column(modifier = modifier.fillMaxWidth()) {
-        // Stage 9: game picker — switches on BOTH phones.
+        // Game picker — switches on BOTH phones (two rows of segments).
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            SegButton(
-                text = "⭕ TTT",
-                selected = chat.gameKind == "ttt",
-                modifier = Modifier.weight(1f)
-            ) { onPickGame("ttt") }
-            SegButton(
-                text = "🔴 CONNECT 4",
-                selected = chat.gameKind == "c4",
-                modifier = Modifier.weight(1f)
-            ) { onPickGame("c4") }
-            SegButton(
-                text = "✊ RPS",
-                selected = chat.gameKind == "rps",
-                modifier = Modifier.weight(1f)
-            ) { onPickGame("rps") }
+            SegButton("⭕ TTT", chat.gameKind == "ttt", Modifier.weight(1f)) { onPickGame("ttt") }
+            SegButton("🔴 C4", chat.gameKind == "c4", Modifier.weight(1f)) { onPickGame("c4") }
+            SegButton("✊ RPS", chat.gameKind == "rps", Modifier.weight(1f)) { onPickGame("rps") }
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            SegButton("⚡ DUEL", chat.gameKind == "duel", Modifier.weight(1f)) { onPickGame("duel") }
+            SegButton("🔤 WORD", chat.gameKind == "hm", Modifier.weight(1f)) { onPickGame("hm") }
         }
 
         Spacer(modifier = Modifier.height(12.dp))
@@ -824,6 +826,8 @@ private fun GameView(
         when (chat.gameKind) {
             "c4" -> C4View(chat = chat, connected = connected)
             "rps" -> RpsView(chat = chat, connected = connected)
+            "duel" -> DuelView(chat = chat, connected = connected, now = now)
+            "hm" -> HmView(chat = chat, connected = connected)
             else -> TttView(chat = chat, connected = connected)
         }
     }
@@ -1505,6 +1509,302 @@ private fun SwipeUpBar(text: String, enabled: Boolean, onSend: () -> Unit) {
             modifier = Modifier.graphicsLayer { alpha = if (enabled) hintAlpha else 0.9f }
         )
     }
+}
+
+// --------------------------------------------------- stage 10: reaction duel
+
+@Composable
+private fun DuelView(chat: ChatUiState, connected: Boolean, now: Long) {
+    val myWins = if (chat.myMark == 'X') chat.duelHostWins else chat.duelGuestWins
+    val theirWins = if (chat.myMark == 'X') chat.duelGuestWins else chat.duelHostWins
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        ScoreChip("YOU", myWins, AccentPurple, Modifier.weight(1f))
+        ScoreChip("MS", chat.duelMyMs ?: 0, MaterialTheme.colorScheme.onSurfaceVariant, Modifier.weight(1f))
+        ScoreChip("THEM", theirWins, AccentCyan, Modifier.weight(1f))
+    }
+
+    Spacer(modifier = Modifier.height(14.dp))
+
+    when (chat.duelPhase) {
+        "idle" -> {
+            Caption(text = if (connected) "Whoever taps faster wins the round."
+            else "CONNECT TO PLAY")
+            Spacer(modifier = Modifier.height(12.dp))
+            FuturisticButton(
+                text = if (connected) "START DUEL" else "CONNECT FIRST",
+                color = AccentPurple,
+                enabled = connected,
+                onClick = { ChatManager.duelBegin() }
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Caption(text = "The screen arms after a random delay — no counting beats.")
+        }
+
+        "wait" -> {
+            val remaining = chat.duelGoAt - now
+            val armed = remaining <= 0 && connected
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(170.dp)
+                    .background(
+                        when {
+                            chat.duelMyDone -> GlassWhite
+                            armed -> AccentPink.copy(alpha = 0.3f)
+                            else -> GlassWhite
+                        },
+                        RoundedCornerShape(20.dp)
+                    )
+                    .let { m ->
+                        if (armed && !chat.duelMyDone) m.clickable { ChatManager.duelTap() } else m
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        text = when {
+                            chat.duelMyDone -> "SENT ✓\nwaiting for them…"
+                            remaining > 0 -> "GET READY…\n" +
+                                "%.1fs".format(remaining / 1000.0)
+                            else -> "TAP!!!"
+                        },
+                        color = when {
+                            chat.duelMyDone -> AccentCyan
+                            armed -> AccentPink
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        fontSize = if (armed && !chat.duelMyDone) 40.sp else 24.sp,
+                        fontWeight = FontWeight.Black,
+                        textAlign = TextAlign.Center,
+                        lineHeight = 34.sp
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+            Caption(
+                text = if (chat.duelMyDone) "Tapped in ${chat.duelMyMs ?: 0} ms — hold tight."
+                else "Wait for TAP!!! — early taps don't count."
+            )
+        }
+
+        "done" -> {
+            val iWon = (chat.duelResult == "host") == (chat.myMark == 'X')
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(140.dp)
+                    .background(
+                        when {
+                            chat.duelResult == "none" -> GlassWhite
+                            iWon -> SuccessGreen.copy(alpha = 0.2f)
+                            else -> DangerRed.copy(alpha = 0.16f)
+                        },
+                        RoundedCornerShape(20.dp)
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        text = when (chat.duelResult) {
+                            "none" -> "TOO SLOW! 🐢"
+                            else -> if (iWon) "YOU WIN! ⚡" else "THEY WIN ⚡"
+                        },
+                        color = when {
+                            chat.duelResult == "none" -> MaterialTheme.colorScheme.onSurfaceVariant
+                            iWon -> SuccessGreen
+                            else -> DangerRed
+                        },
+                        fontSize = 30.sp,
+                        fontWeight = FontWeight.Black
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "your reaction: ${chat.duelMyMs ?: "—"} ms",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 13.sp
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(12.dp))
+            FuturisticButton(
+                text = "PLAY AGAIN",
+                color = AccentPurple,
+                enabled = connected,
+                onClick = { ChatManager.duelBegin() }
+            )
+        }
+    }
+}
+
+// --------------------------------------------------------- stage 10: hangman
+
+private val GALLOWS = arrayOf(
+    "     ┌───┐\n     │   │\n     │\n     │\n     │\n ═════╧",
+    "     ┌───┐\n     │   │\n     │   O\n     │\n     │\n ═════╧",
+    "     ┌───┐\n     │   │\n     │   O\n     │   │\n     │\n ═════╧",
+    "     ┌───┐\n     │   │\n     │   O\n     │  ╱│\n     │\n ═════╧",
+    "     ┌───┐\n     │   │\n     │   O\n     │  ╱│╲\n     │\n ═════╧",
+    "     ┌───┐\n     │   │\n     │   O\n     │  ╱│╲\n     │  ╱\n ═════╧",
+    "     ┌───┐\n     │   │\n     │   O\n     │  ╱│╲\n     │  ╱ ╲\n ═════╧"
+)
+
+@Composable
+private fun HmView(chat: ChatUiState, connected: Boolean) {
+    val alphabet = "abcdefghijklmnopqrstuvwxyz"
+    val word = if (chat.hmIdx >= 0) WordList.wordAt(chat.hmIdx) else ""
+    val mask = if (chat.hmIdx >= 0) WordList.mask(word, chat.hmGuesses) else ""
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        ScoreChip("SOLVED", chat.hmSolved, SuccessGreen, Modifier.weight(1f))
+        ScoreChip(
+            "WRONG", chat.hmWrong,
+            if (chat.hmWrong >= WordList.MAX_WRONG) DangerRed
+            else MaterialTheme.colorScheme.onSurfaceVariant,
+            Modifier.weight(1f)
+        )
+        ScoreChip("HANGED", chat.hmHanged, DangerRed, Modifier.weight(1f))
+    }
+
+    Spacer(modifier = Modifier.height(12.dp))
+
+    val status = when {
+        !connected -> "CONNECT TO PLAY"
+        chat.hmIdx < 0 && chat.myMark == 'X' -> "TAP NEW WORD TO START"
+        chat.hmIdx < 0 -> "WAITING FOR THE HOST'S WORD…"
+        chat.hmOver && chat.hmWrong < WordList.MAX_WRONG -> "SOLVED! 🎉"
+        chat.hmOver -> "HANGED! 💀"
+        else -> "GUESS A LETTER"
+    }
+    Caption(
+        text = status,
+        color = when {
+            !connected -> DangerRed
+            chat.hmOver && chat.hmWrong < WordList.MAX_WRONG -> SuccessGreen
+            chat.hmOver -> DangerRed
+            else -> MaterialTheme.colorScheme.onSurfaceVariant
+        }
+    )
+
+    Spacer(modifier = Modifier.height(10.dp))
+
+    // Gallows picture + word mask side by side.
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = GALLOWS[chat.hmWrong.coerceIn(0, GALLOWS.size - 1)],
+            color = TextSecondary,
+            fontSize = 11.sp,
+            lineHeight = 15.sp,
+            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace
+        )
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = if (mask.isEmpty()) "— — —"
+                else mask.replace("_", "▁").toCharArray().joinToString(" "),
+                color = MaterialTheme.colorScheme.onBackground,
+                fontSize = 24.sp,
+                fontWeight = FontWeight.Black,
+                letterSpacing = 3.sp
+            )
+            if (chat.hmIdx >= 0) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Caption(
+                    text = "${word.length} letters · tried: " +
+                        (chat.hmGuesses.ifEmpty { "none" }),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        }
+    }
+
+    Spacer(modifier = Modifier.height(12.dp))
+
+    if (chat.hmIdx < 0) {
+        FuturisticButton(
+            text = if (chat.myMark == 'X') "NEW WORD"
+            else "ASK HOST FOR A WORD",
+            color = AccentPurple,
+            enabled = connected,
+            onClick = { ChatManager.hmNewWord() }
+        )
+    } else {
+        FuturisticButton(
+            text = if (chat.hmOver) "NEXT WORD" else "NEW WORD",
+            color = AccentPurple,
+            enabled = connected,
+            onClick = { ChatManager.hmNewWord() }
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+        // Alphabet grid: tried letters dim out.
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            alphabet.chunked(7).forEach { rowLetters ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    rowLetters.forEach { ch ->
+                        val tried = ch in chat.hmGuesses
+                        val canTap = connected && !chat.hmOver && !tried && chat.hmIdx >= 0
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(44.dp)
+                                .background(
+                                    if (tried) GlassWhite.copy(alpha = 0.4f)
+                                    else if (canTap) AccentPurple.copy(alpha = 0.22f)
+                                    else GlassWhite,
+                                    RoundedCornerShape(10.dp)
+                                )
+                                .let { m ->
+                                    if (canTap) m.clickable { ChatManager.hmGuess(ch) } else m
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = ch.uppercase(),
+                                color = when {
+                                    tried -> MaterialTheme.colorScheme.onSurfaceVariant
+                                    canTap -> MaterialTheme.colorScheme.onSurface
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.graphicsLayer {
+                                    alpha = if (tried) 0.4f else 1f
+                                }
+                            )
+                        }
+                    }
+                    // Pad the last row so weights stay even.
+                    repeat(7 - rowLetters.length) {
+                        Spacer(modifier = Modifier.weight(1f))
+                    }
+                }
+            }
+        }
+    }
+
+    Spacer(modifier = Modifier.height(8.dp))
+    Caption(
+        text = if (chat.myMark == 'X') {
+            "You pick the word — only its index travels; both phones share every guess."
+        } else {
+            "The host picks the word — every guess syncs live."
+        }
+    )
 }
 
 // ------------------------------------------------------------- view switcher
