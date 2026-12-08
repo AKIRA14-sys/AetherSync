@@ -60,5 +60,12 @@ data class SessionUiState(
     /** Human-readable error, cleared when the user dismisses it. */
     val error: String? = null,
     /** Session expiry (epoch millis); 0 when unlimited. */
-    val sessionExpiresAt: Long = 0L
+    val sessionExpiresAt: Long = 0L,
+    /**
+     * Host role: credentials of the temporary Wi-Fi Direct network the host
+     * created. Embedded in the pairing QR so the joiner can join it silently
+     * (no system invitation, no password typed). Never any IP/port info.
+     */
+    val groupSsid: String? = null,
+    val groupPassphrase: String? = null
 )

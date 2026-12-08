@@ -66,4 +66,46 @@ class QRManagerTest {
         val parsed = QRManager.parseQR(payload)
         assertEquals("654321", parsed?.code)
     }
+
+    // ------------------------------------------- stage 12: silent Wi-Fi join
+
+    @Test
+    fun parseQR_withWifiCredentials_returnsThem() {
+        val payload = QRManager.buildPayload("483920", "DIRECT-xy-ABC123", "hunter2secret")
+        val info = QRManager.parseQR(payload)
+        assertNotNull(info)
+        assertEquals("483920", info?.code)
+        assertEquals("DIRECT-xy-ABC123", info?.ssid)
+        assertEquals("hunter2secret", info?.psk)
+    }
+
+    @Test
+    fun parseQR_wifiCredentialsWithSpecialCharacters_roundTrip() {
+        val ssid = "DIRECT-xy A+B/C"
+        val psk = "pass word+with&symbols"
+        val info = QRManager.parseQR(QRManager.buildPayload("111222", ssid, psk))
+        assertEquals(ssid, info?.ssid)
+        assertEquals(psk, info?.psk)
+    }
+
+    @Test
+    fun parseQR_ssidWithoutPsk_isRejected() {
+        // A half pair cannot join anything — reject rather than guess.
+        assertNull(QRManager.parseQR("swipedrop://pair?code=123456&ssid=DIRECT-xy-ABC"))
+        assertNull(QRManager.parseQR("swipedrop://pair?code=123456&psk=secretpass"))
+    }
+
+    @Test
+    fun parseQR_unknownParametersStillRejected_evenWithWifiPair() {
+        assertNull(
+            QRManager.parseQR(
+                "swipedrop://pair?code=123456&ssid=DIRECT-xy-ABC&psk=secretpass&ip=10.0.0.1"
+            )
+        )
+    }
+
+    @Test
+    fun parseQR_wifiParamsWithoutCode_areRejected() {
+        assertNull(QRManager.parseQR("swipedrop://pair?ssid=DIRECT-xy-ABC&psk=secretpass"))
+    }
 }

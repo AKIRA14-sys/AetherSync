@@ -62,6 +62,12 @@ def main() -> None:
     emit(f"=== FULL LOG ({path.name}, {len(lines)} lines, {path.stat().st_size} bytes) ===\n" + dump)
     emit(f"{path.name}: {len(lines)} lines, {path.stat().st_size} bytes")
 
+    # Android lint details live in the XML report, not the console (the
+    # console only prints the FIRST error). Emit them immediately after the
+    # full log — GitHub stores only the first ~10 annotations, so entries
+    # appended at the end would be dropped.
+    emitLintReports(emit)
+
     # Head of the log (progress banner + any early configuration errors).
     for ln in [x for x in lines if x.strip()][:30]:
         emit("HEAD| " + ln.strip()[:500])
@@ -127,10 +133,6 @@ def main() -> None:
     tail = [ln for ln in lines if ln.strip()][-40:]
     for ln in tail:
         emit(ln.strip()[:500])
-
-    # 5. Android lint details live in the XML report, not the console.
-    emitLintReports(emit)
-
 
 if __name__ == "__main__":
     try:
