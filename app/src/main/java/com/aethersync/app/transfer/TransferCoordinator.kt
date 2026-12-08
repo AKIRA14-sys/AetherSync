@@ -241,7 +241,11 @@ class TransferCoordinator(
 
     fun onData(payload: ByteArray) {
         val state = currentIncoming ?: run {
-            onProtocolViolation("data frame without an active receive")
+            // No active receive. DATA frames carry no file id, so this is
+            // either a straggler already in flight when a transfer was
+            // cancelled/finished, or data for a file we never agreed to.
+            // Dropping is safe: the sender's ack/verification timeout and
+            // the receiver's SHA-256 check catch genuine confusion.
             return
         }
         if (state.localCancel) return // draining — discard payload
