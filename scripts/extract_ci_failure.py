@@ -11,6 +11,30 @@ import sys
 from pathlib import Path
 
 
+def emitLintReports(emit) -> None:
+    """Parse app/build/**/lint-results*.xml and emit Error-severity issues."""
+    import glob
+    import xml.etree.ElementTree as ET
+
+    for path in glob.glob("app/build/**/lint-results*.xml", recursive=True):
+        try:
+            tree = ET.parse(path)
+        except Exception:
+            continue
+        for issue in tree.getroot().iter("issue"):
+            if issue.get("severity") != "Error":
+                continue
+            msg = (issue.get("message") or "").replace("\n", " ")
+            iid = issue.get("id") or "Lint"
+            loc = issue.find("location")
+            loc_txt = ""
+            if loc is not None:
+                f = loc.get("file") or ""
+                line = loc.get("line") or ""
+                loc_txt = f"{f}:{line}: " if f else ""
+            emit(f"{loc_txt}{iid}: {msg}")
+
+
 def main() -> None:
     if len(sys.argv) < 2:
         print("::error::Gradle failed (no log file given)")
@@ -75,11 +99,19 @@ def main() -> None:
                     emit(extra.strip())
             break
 
-    # 4. Last resort: last non-empty lines of the log
-    if not errors and not failed_tests:
-        tail = [ln for ln in lines if ln.strip()][-15:]
-        for ln in tail:
-            emit(ln)
+    # 4. Tail of the log (always — catches "What went wrong" variants and
+    #    lint summaries that do not match the patterns above).
+    import re as _re
+    tail = [ln for ln in lines if ln.strip()][-40:]
+    interesting = [
+        ln for ln in tail
+        if _re.search(r"error|failed|what went wrong|lint found|see the report", ln, _re.I)
+    ]
+    for ln in interesting[:12]:
+        emit(ln.strip())
+
+    # 5. Android lint details live in the XML report, not the console.
+    emitLintReports(emit)
 
 
 if __name__ == "__main__":
