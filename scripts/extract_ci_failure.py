@@ -55,7 +55,23 @@ def main() -> None:
         # the annotation command protocol.
         print("::error::" + text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
 
-    emit(f"Gradle failed — full tail of {path.name} follows the errors below")
+    emit(f"{path.name}: {len(lines)} lines, {path.stat().st_size} bytes")
+
+    # Head of the log (progress banner + any early configuration errors).
+    for ln in [x for x in lines if x.strip()][:30]:
+        emit("HEAD| " + ln.strip()[:500])
+
+    # Anything diagnostic anywhere in the log.
+    import re as _re_anywhere
+    diag = [
+        x for x in lines
+        if _re_anywhere.search(
+            r"^e: |^w: .*error|Exception|What went wrong|Caused by|FAILURE|Kotlin compile|OutOfMemory|error:",
+            x,
+        )
+    ]
+    for ln in diag[:50]:
+        emit("DIAG| " + ln.strip()[:500])
 
     # 1. Kotlin compile errors (e: lines)
     errors = [ln for ln in out.splitlines() if ln.startswith("e: ")]
