@@ -332,15 +332,15 @@ object SessionManager : PeerLink.Listener {
                     .setSsid(ssid)
                     .setWpa2Passphrase(psk)
                     .build()
-                val status = wm.addNetworkSuggestion(suggestion)
-                val ok = status == WifiManager.STATUS_NETWORK_SUGGESTION_SUCCESS
+                val status = wm.addNetworkSuggestions(listOf(suggestion))
+                val ok = status == WifiManager.STATUS_NETWORK_SUGGESTIONS_SUCCESS
                 joinedSsid = if (ok) ssid else null
                 ok
             } else {
                 val conf = WifiConfiguration().apply {
                     SSID = "\"$ssid\""
                     preSharedKey = "\"$psk\""
-                    allowedKeyManagement = WifiConfiguration.KeyMgmt.WPA2_PSK
+                    allowedKeyManagement.set(WifiConfiguration.KeyMgmt.WPA2_PSK)
                 }
                 val id = wm.addNetwork(conf)
                 if (id == -1) return false
@@ -370,13 +370,15 @@ object SessionManager : PeerLink.Listener {
     }
 
     /** The address of whoever hands out IPs on the network we just joined. */
-    private fun gatewayAddress(): java.net.InetAddress? = try {
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val active = cm.activeNetwork ?: return null
-        val lp = cm.getLinkProperties(active) ?: return null
-        lp.routes.firstOrNull { it.isDefaultRoute }?.gateway
-    } catch (e: Exception) {
-        null
+    private fun gatewayAddress(): java.net.InetAddress? {
+        return try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val active = cm.activeNetwork ?: return null
+            val lp = cm.getLinkProperties(active) ?: return null
+            lp.routes.firstOrNull { it.isDefaultRoute }?.gateway
+        } catch (e: Exception) {
+            null
+        }
     }
 
     /** Removes the silently-joined network so we never auto-rejoin it later. */
