@@ -193,6 +193,27 @@ class LocalNetworkManager(context: Context) {
         })
     }
 
+    /**
+     * Synchronous snapshot of our own Wi-Fi Direct group (SSID + passphrase).
+     * Blocking — call from a background thread. Returns null on timeout or
+     * when no group exists yet.
+     */
+    @SuppressLint("MissingPermission") // caller holds the discovery permissions
+    fun requestGroupInfo(): android.net.wifi.p2p.WifiP2pGroup? {
+        var group: android.net.wifi.p2p.WifiP2pGroup? = null
+        val latch = java.util.concurrent.CountDownLatch(1)
+        try {
+            manager.requestGroupInfo(channel) { g ->
+                group = g
+                latch.countDown()
+            }
+            if (!latch.await(2, java.util.concurrent.TimeUnit.SECONDS)) return null
+        } catch (e: Exception) {
+            return null
+        }
+        return group
+    }
+
     fun removeGroup(onResult: ((Boolean) -> Unit)? = null) {
         manager.removeGroup(channel, object : WifiP2pManager.ActionListener {
             override fun onSuccess() { onResult?.invoke(true) }

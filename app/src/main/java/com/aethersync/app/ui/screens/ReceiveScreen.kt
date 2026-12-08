@@ -142,7 +142,10 @@ fun ReceiveScreen(
         if (contents != null) {
             val info = QRManager.parseQR(contents)
             if (info != null) {
-                withDiscoveryPermissions { SessionManager.beginJoin(info.code) }
+                // QR may carry the host network's credentials (silent join).
+                withDiscoveryPermissions {
+                    SessionManager.beginJoin(info.code, info.ssid, info.psk)
+                }
             } else {
                 SessionManager.setError("That QR code is not a SwipeDrop pairing code.")
             }
@@ -192,6 +195,8 @@ fun ReceiveScreen(
 
             SessionPhase.HOSTING -> HostPanel(
                 code = sessionState.pairingCode,
+                ssid = sessionState.groupSsid,
+                psk = sessionState.groupPassphrase,
                 expiresAt = sessionState.pairingExpiresAt,
                 peers = sessionState.peers.size,
                 onRegenerate = { SessionManager.regeneratePairingCode() },
@@ -313,6 +318,8 @@ private fun IdleChoice(
 @Composable
 private fun HostPanel(
     code: String?,
+    ssid: String?,
+    psk: String?,
     expiresAt: Long,
     peers: Int,
     onRegenerate: () -> Unit,
@@ -325,8 +332,20 @@ private fun HostPanel(
             delay(1000)
         }
     }
-    val qrBitmap = remember(code) {
-        code?.let { runCatching { QRManager.generatePairingQR(it) }.getOrNull() }
+    // Wait for the host network's credentials so the QR lets the other
+    // phone join it silently; fall back to a code-only QR after 5 s (that
+    // guest then uses the classic Wi-Fi Direct invitation flow).
+    val qrReady = produceState(initialValue = false, ssid, psk) {
+        if (!ssid.isNullOrEmpty() && !psk.isNullOrEmpty()) {
+            value = true
+            return@produceState
+        }
+        delay(5000)
+        value = true
+    }
+    val qrBitmap = remember(code, ssid, psk, qrReady.value) {
+        if (!qrReady.value) null
+        else code?.let { runCatching { QRManager.generatePairingQR(it, ssid, psk) }.getOrNull() }
     }
 
     GlassPanel(modifier = Modifier.fillMaxWidth()) {
@@ -364,7 +383,10 @@ private fun HostPanel(
                         .padding(8.dp)
                 )
             } else {
-                Caption(text = "Generating QR…", modifier = Modifier.fillMaxWidth())
+                Caption(
+                    text = "Preparing the host network…",
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
 
             Spacer(modifier = Modifier.height(14.dp))
@@ -486,8 +508,8 @@ private fun ConnectingPanel() {
             PanelLabel("CONNECTING…", AccentCyan)
             Spacer(modifier = Modifier.height(6.dp))
             Caption(
-                text = "Establishing a secure link. Accept the Wi-Fi Direct invitation " +
-                    "if the other device shows one.",
+                text = "Joining the host's temporary network automatically — " +
+                    "this takes a few seconds. Approve any system prompt if one appears.",
                 modifier = Modifier.fillMaxWidth()
             )
         }

@@ -1,7 +1,12 @@
 package com.aethersync.app.session
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.wifi.WifiConfiguration
+import android.net.wifi.WifiManager
+import android.net.wifi.WifiNetworkSuggestion
 import android.net.wifi.p2p.WifiP2pDevice
+import android.os.Build
 import android.provider.Settings
 import com.aethersync.app.chat.ChatManager
 import com.aethersync.app.model.PeerInfo
@@ -54,6 +59,10 @@ object SessionManager : PeerLink.Listener {
     const val SESSION_TTL_MILLIS = 30 * 60_000L
     const val DISCOVERY_INTERVAL_MS = 12_000L
     const val CONNECT_TIMEOUT_MS = 25_000L
+    /** Wi-Fi Direct group owners always sit on this address. */
+    const val GO_FALLBACK_ADDRESS = "192.168.49.1"
+    /** How long the joiner waits to associate + get an IP from the host. */
+    const val WIFI_JOIN_TIMEOUT_MS = 15_000L
 
     private lateinit var appContext: Context
 
@@ -74,6 +83,26 @@ object SessionManager : PeerLink.Listener {
     private var connectWatchJob: Job? = null
     private var expiryJob: Job? = null
     @Volatile private var coordinator: TransferCoordinator? = null
+    /** Network we joined silently (guest, QR path) — removed on teardown. */
+    @Volatile private var joinedSsid: String? = null
+    @Volatile private var joinedNetworkId: Int? = null
+
+    private val wifiManager: WifiManager
+        get() = context.getSystemService(Context.WIFI_SERVICE) as WifiManager
+
+    /** Wi-Fi must be on — both roles ride the Wi-Fi radio. */
+    @Suppress("DEPRECATION") // isWifiEnabled/setWifiEnabled still report truth
+    private fun ensureWifiOn(): Boolean {
+        val wm = wifiManager
+        if (wm.isWifiEnabled) return true
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            // Apps may still flip Wi-Fi on up to Android 9.
+            wm.setWifiEnabled(true)
+            if (wm.isWifiEnabled) return true
+        }
+        setError("Turn on Wi-Fi first — SwipeDrop connects the two phones over Wi-Fi.")
+        return false
+    }
 
     fun init(context: Context) {
         if (::appContext.isInitialized) return
@@ -137,6 +166,7 @@ object SessionManager : PeerLink.Listener {
             setError("A session is already active.")
             return
         }
+        if (!ensureWifiOn()) return
         joinToken = null
         issuePairingCode()
         setPhase(SessionPhase.HOSTING, SessionRole.HOST)
@@ -145,13 +175,49 @@ object SessionManager : PeerLink.Listener {
             onConnection = { socket -> handleIncomingSocket(socket) },
             onError = { e -> setError("Pairing server error: ${e.message}") }
         )
-        network.createGroup { ok ->
-            if (!ok) {
-                setError("Could not start a Wi-Fi Direct group. Toggle Wi-Fi and try again.")
-                teardownToIdle()
+        network.createGroup { ok -> createGroupHandlingStale(ok, retriesLeft = 1) }
+        startDiscoveryLoop()
+    }
+
+    /**
+     * A leftover group from an earlier session can make createGroup fail
+     * with BUSY — remove it once and retry before giving up.
+     */
+    private fun createGroupHandlingStale(ok: Boolean, retriesLeft: Int) {
+        if (ok) {
+            publishGroupCredentials()
+            return
+        }
+        if (retriesLeft > 0) {
+            network.removeGroup {
+                network.createGroup { ok2 -> createGroupHandlingStale(ok2, retriesLeft - 1) }
+            }
+            return
+        }
+        setError("Could not start a Wi-Fi Direct group. Toggle Wi-Fi and try again.")
+        teardownToIdle()
+    }
+
+    /**
+     * Reads our group's SSID + passphrase so the pairing QR can let the
+     * other phone join the temporary network automatically (no system
+     * invitation, no password typed). If the OEM won't hand them over the
+     * QR stays code-only and the guest falls back to the classic
+     * Wi-Fi Direct invitation flow.
+     */
+    private fun publishGroupCredentials() {
+        scope.launch {
+            repeat(10) {
+                val group = network.requestGroupInfo()
+                val ssid = group?.networkName
+                val psk = group?.passphrase
+                if (!ssid.isNullOrEmpty() && !psk.isNullOrEmpty()) {
+                    _state.update { s -> s.copy(groupSsid = ssid, groupPassphrase = psk) }
+                    return@launch
+                }
+                delay(400)
             }
         }
-        startDiscoveryLoop()
     }
 
     /** Replaces the current code with a fresh one (hosting only). */
@@ -180,7 +246,7 @@ object SessionManager : PeerLink.Listener {
      * Guest role: remember the pairing code (from QR or manual entry) and
      * start discovering nearby devices.
      */
-    fun beginJoin(code: String) {
+    fun beginJoin(code: String, ssid: String? = null, psk: String? = null) {
         if (!Pairing.isWellFormed(code)) {
             setError("Pairing codes are 6 digits.")
             return
@@ -189,11 +255,150 @@ object SessionManager : PeerLink.Listener {
             setError("A session is already active.")
             return
         }
+        if (!ensureWifiOn()) return
         joinToken = code
         currentCode = null
-        _state.update { it.copy(pairingCode = null, pairingExpiresAt = 0L, peerName = null) }
+        _state.update {
+            it.copy(
+                pairingCode = null,
+                pairingExpiresAt = 0L,
+                peerName = null,
+                groupSsid = null,
+                groupPassphrase = null
+            )
+        }
+        if (!ssid.isNullOrEmpty() && !psk.isNullOrEmpty()) {
+            // Xender-style: the QR carried the host network's credentials.
+            // Join it directly — no discovery list, no system invitation.
+            stopDiscoveryLoop()
+            setPhase(SessionPhase.CONNECTING, SessionRole.GUEST)
+            scope.launch { joinHostNetwork(ssid, psk) }
+            return
+        }
         setPhase(SessionPhase.DISCOVERING, SessionRole.GUEST)
         startDiscoveryLoop()
+    }
+
+    /**
+     * Silent join of the host's temporary network (QR path):
+     * hand the credentials to the OS → it associates by itself → dial the
+     * group owner → normal pairing handshake on top.
+     */
+    private suspend fun joinHostNetwork(ssid: String, psk: String) {
+        if (!addWifiNetwork(ssid, psk)) {
+            failJoin("Couldn't prepare to join the host's network. Check Wi-Fi is on and retry.")
+            return
+        }
+        if (!awaitWifiConnection(ssid, WIFI_JOIN_TIMEOUT_MS)) {
+            failJoin(
+                "Couldn't join the host's temporary network. " +
+                    "Make sure Wi-Fi is on and the host is still hosting, then retry."
+            )
+            return
+        }
+        try {
+            val target = gatewayAddress()
+                ?: java.net.InetAddress.getByName(GO_FALLBACK_ADDRESS)
+            val socket = network.connectSocket(target, Protocol.DEFAULT_PORT, 8_000)
+            startLinkAsGuest(socket)
+        } catch (e: Exception) {
+            failJoin(
+                "Joined the network but couldn't reach the host. " +
+                    "Make sure it is still hosting, then retry."
+            )
+        }
+    }
+
+    /** Guest gave up before the link existed — full clean slate + message. */
+    private fun failJoin(message: String) {
+        teardownToIdle()
+        setError(message)
+    }
+
+    /**
+     * Offers the host's network to the OS. Android 10+: silent suggestion
+     * (the system joins on its own — no dialog, no typed password).
+     * Android 8–9: classic addNetwork + forced connect.
+     */
+    @Suppress("DEPRECATION")
+    private fun addWifiNetwork(ssid: String, psk: String): Boolean {
+        val wm = wifiManager
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                // Drop our own stale suggestion from a previous session first.
+                val stale = wm.networkSuggestions.filter { it.ssid == ssid }
+                if (stale.isNotEmpty()) wm.removeNetworkSuggestions(stale)
+                val suggestion = WifiNetworkSuggestion.Builder()
+                    .setSsid(ssid)
+                    .setWpa2Passphrase(psk)
+                    .build()
+                val status = wm.addNetworkSuggestion(suggestion)
+                val ok = status == WifiManager.STATUS_NETWORK_SUGGESTION_SUCCESS
+                joinedSsid = if (ok) ssid else null
+                ok
+            } else {
+                val conf = WifiConfiguration().apply {
+                    SSID = "\"$ssid\""
+                    preSharedKey = "\"$psk\""
+                    allowedKeyManagement = WifiConfiguration.KeyMgmt.WPA2_PSK
+                }
+                val id = wm.addNetwork(conf)
+                if (id == -1) return false
+                joinedNetworkId = id
+                wm.enableNetwork(id, true) && wm.reconnect()
+            }
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /** Polls until we are associated with [ssid] AND hold a DHCP address. */
+    @Suppress("DEPRECATION") // connectionInfo/ipAddress are the portable way here
+    private suspend fun awaitWifiConnection(ssid: String, timeoutMs: Long): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        val quoted = "\"$ssid\""
+        while (System.currentTimeMillis() < deadline) {
+            try {
+                val info = wifiManager.connectionInfo
+                if (info != null && info.ssid == quoted && info.ipAddress != 0) return true
+            } catch (e: Exception) {
+                // permission quirks mid-poll — keep trying until the deadline
+            }
+            delay(400)
+        }
+        return false
+    }
+
+    /** The address of whoever hands out IPs on the network we just joined. */
+    private fun gatewayAddress(): java.net.InetAddress? = try {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val active = cm.activeNetwork ?: return null
+        val lp = cm.getLinkProperties(active) ?: return null
+        lp.routes.firstOrNull { it.isDefaultRoute }?.gateway
+    } catch (e: Exception) {
+        null
+    }
+
+    /** Removes the silently-joined network so we never auto-rejoin it later. */
+    @Suppress("DEPRECATION") // disableNetwork on the legacy path
+    private fun leaveJoinedWifiNetwork() {
+        val ssid = joinedSsid
+        val netId = joinedNetworkId
+        joinedSsid = null
+        joinedNetworkId = null
+        if (ssid == null && netId == null) return
+        try {
+            val wm = wifiManager
+            if (ssid != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val ours = wm.networkSuggestions.filter { it.ssid == ssid }
+                if (ours.isNotEmpty()) wm.removeNetworkSuggestions(ours)
+            }
+            if (netId != null) {
+                wm.disableNetwork(netId)
+            }
+        } catch (e: Exception) {
+            // Best effort — a leftover suggestion only matters if stale.
+        }
     }
 
     fun cancelJoin() {
@@ -298,13 +503,12 @@ object SessionManager : PeerLink.Listener {
             try {
                 startLink(socket, HandshakeRole.CLIENT)
             } catch (e: Exception) {
-                joinToken = null
-                // startLink already released its own slot (compareAndSet);
-                // never blanket-clear here — that could wipe a live link.
+                // startLink already released its own slot (compareAndSet).
+                // Tear down fully so a silently-joined network is left too.
+                teardownToIdle()
                 setError(
                     "Pairing failed — check the code and that it has not expired, then try again."
                 )
-                setPhase(SessionPhase.IDLE, null)
             }
         }
     }
@@ -498,6 +702,7 @@ object SessionManager : PeerLink.Listener {
         coordinator?.close()
         coordinator = null
         ChatManager.detach()
+        leaveJoinedWifiNetwork()
         stopDiscoveryLoop()
         connectWatchJob?.cancel()
         expiryJob?.cancel()
