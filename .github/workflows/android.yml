@@ -53,6 +53,10 @@ jobs:
           STATUS=$?
           set -e
           if [ "$STATUS" -ne 0 ]; then
+            LINT_TXT="app/build/intermediates/lint_intermediate_text_report/debug/lint-results-debug.txt"
+            if [ -f "$LINT_TXT" ]; then
+              { echo "=== LINT TEXT REPORT (all errors) ==="; cat "$LINT_TXT"; } >> lint-log.txt
+            fi
             python3 scripts/extract_ci_failure.py lint-log.txt
           fi
           exit $STATUS
