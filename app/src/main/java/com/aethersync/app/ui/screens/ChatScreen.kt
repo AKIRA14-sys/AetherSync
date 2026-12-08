@@ -2,7 +2,7 @@ package com.aethersync.app.ui.screens
 
 import android.media.AudioManager
 import android.media.ToneGenerator
-import android.view.accessibility.HapticFeedbackConstants
+import android.view.HapticFeedbackConstants
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -27,14 +27,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberInfiniteTransition
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -336,7 +337,7 @@ private fun ComposeCard(
     }
 
     // Pulsing affordance on the hint bar.
-    val transition = androidx.compose.runtime.rememberInfiniteTransition(label = "hint")
+    val transition = rememberInfiniteTransition(label = "hint")
     val hintAlpha by transition.animateFloat(
         initialValue = 0.45f,
         targetValue = 1f,
@@ -389,14 +390,7 @@ private fun ComposeCard(
                 color = MaterialTheme.colorScheme.onSurface,
                 fontSize = 15.sp
             ),
-            maxLines = 4,
-            colors = TextFieldDefaults.outlinedTextFieldColors(
-                textColor = MaterialTheme.colorScheme.onSurface,
-                cursorColor = AccentCyan,
-                focusedBorderColor = Color.Transparent,
-                unfocusedBorderColor = Color.Transparent,
-                placeholderColor = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            maxLines = 4
         )
 
         Spacer(modifier = Modifier.height(10.dp))
@@ -442,7 +436,7 @@ private fun ComposeCard(
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Bold,
                 letterSpacing = 1.sp,
-                modifier = androidx.compose.ui.graphics.graphicsLayer {
+                modifier = Modifier.graphicsLayer {
                     alpha = if (canSend) hintAlpha else 0.9f
                 }
             )
