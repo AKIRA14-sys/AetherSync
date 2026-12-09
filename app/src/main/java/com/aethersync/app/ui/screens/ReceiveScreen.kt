@@ -197,6 +197,7 @@ fun ReceiveScreen(
                 code = sessionState.pairingCode,
                 ssid = sessionState.groupSsid,
                 psk = sessionState.groupPassphrase,
+                credsFailed = sessionState.groupCredsFailed,
                 expiresAt = sessionState.pairingExpiresAt,
                 peers = sessionState.peers.size,
                 onRegenerate = { SessionManager.regeneratePairingCode() },
@@ -320,6 +321,7 @@ private fun HostPanel(
     code: String?,
     ssid: String?,
     psk: String?,
+    credsFailed: Boolean,
     expiresAt: Long,
     peers: Int,
     onRegenerate: () -> Unit,
@@ -332,19 +334,15 @@ private fun HostPanel(
             delay(1000)
         }
     }
-    // Wait for the host network's credentials so the QR lets the other
-    // phone join it silently; fall back to a code-only QR after 5 s (that
-    // guest then uses the classic Wi-Fi Direct invitation flow).
-    val qrReady = produceState(initialValue = false, ssid, psk) {
-        if (!ssid.isNullOrEmpty() && !psk.isNullOrEmpty()) {
-            value = true
-            return@produceState
-        }
-        delay(5000)
-        value = true
-    }
-    val qrBitmap = remember(code, ssid, psk, qrReady.value) {
-        if (!qrReady.value) null
+    // The QR is only shown once it can do its job: full (code + network
+    // credentials → silent auto-join) when the host network is ready, or
+    // code-only when the OEM refused to share credentials (guest then uses
+    // the classic invitation flow). No blind timer — an early scan must
+    // never capture a half-ready QR.
+    val credsReady = !ssid.isNullOrEmpty() && !psk.isNullOrEmpty()
+    val qrReady = credsReady || credsFailed
+    val qrBitmap = remember(code, ssid, psk, qrReady) {
+        if (!qrReady) null
         else code?.let { runCatching { QRManager.generatePairingQR(it, ssid, psk) }.getOrNull() }
     }
 
@@ -385,6 +383,26 @@ private fun HostPanel(
             } else {
                 Caption(
                     text = "Preparing the host network…",
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            when {
+                credsReady -> Caption(
+                    text = "✓ Network ready — scanning this QR joins automatically",
+                    modifier = Modifier.fillMaxWidth(),
+                    color = AccentCyan
+                )
+
+                credsFailed -> Caption(
+                    text = "⚠ Auto-join unavailable on this device — the other " +
+                        "phone must use the 6-digit code instead.",
+                    modifier = Modifier.fillMaxWidth(),
+                    color = DangerRed
+                )
+
+                else -> Caption(
+                    text = "Almost ready — do not scan yet.",
                     modifier = Modifier.fillMaxWidth()
                 )
             }
@@ -501,6 +519,7 @@ private fun JoinPanel(
 
 @Composable
 private fun ConnectingPanel() {
+    val sessionState by SessionManager.state.collectAsState()
     GlassPanel(modifier = Modifier.fillMaxWidth()) {
         Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
             RadarStage()
@@ -508,8 +527,8 @@ private fun ConnectingPanel() {
             PanelLabel("CONNECTING…", AccentCyan)
             Spacer(modifier = Modifier.height(6.dp))
             Caption(
-                text = "Joining the host's temporary network automatically — " +
-                    "this takes a few seconds. Approve any system prompt if one appears.",
+                text = sessionState.joinStep
+                    ?: "Joining the host's temporary network automatically…",
                 modifier = Modifier.fillMaxWidth()
             )
         }
