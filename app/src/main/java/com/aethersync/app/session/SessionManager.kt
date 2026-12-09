@@ -408,6 +408,9 @@ object SessionManager : PeerLink.Listener {
         psk: String,
         timeoutMs: Int
     ): Network? {
+        // The specifier API is Android 10+; guard here (not only at the
+        // call site) so lint can see it under minSdk 26.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
         val cm = context.getSystemService(ConnectivityManager::class.java) ?: return null
         val specifier = try {
             WifiNetworkSpecifier.Builder()
