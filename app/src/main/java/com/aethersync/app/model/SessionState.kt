@@ -67,5 +67,12 @@ data class SessionUiState(
      * (no system invitation, no password typed). Never any IP/port info.
      */
     val groupSsid: String? = null,
-    val groupPassphrase: String? = null
+    val groupPassphrase: String? = null,
+    /**
+     * Host role: true when the temporary network's credentials could NOT be
+     * read — the QR then stays code-only and auto-join is unavailable.
+     */
+    val groupCredsFailed: Boolean = false,
+    /** Guest role: human-readable progress of the silent join, step by step. */
+    val joinStep: String? = null
 )

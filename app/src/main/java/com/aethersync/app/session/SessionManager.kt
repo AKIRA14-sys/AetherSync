@@ -1,12 +1,19 @@
 package com.aethersync.app.session
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.wifi.WifiConfiguration
 import android.net.wifi.WifiManager
+import android.net.wifi.WifiNetworkSpecifier
 import android.net.wifi.WifiNetworkSuggestion
 import android.net.wifi.p2p.WifiP2pDevice
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import com.aethersync.app.chat.ChatManager
 import com.aethersync.app.model.PeerInfo
@@ -40,9 +47,11 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeout
 import java.net.Socket
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.resume
 
 /**
  * Process-wide owner of the SwipeDrop session: identity, Wi-Fi Direct
@@ -61,8 +70,14 @@ object SessionManager : PeerLink.Listener {
     const val CONNECT_TIMEOUT_MS = 25_000L
     /** Wi-Fi Direct group owners always sit on this address. */
     const val GO_FALLBACK_ADDRESS = "192.168.49.1"
-    /** How long the joiner waits to associate + get an IP from the host. */
-    const val WIFI_JOIN_TIMEOUT_MS = 15_000L
+    /** Grace period for the silent suggestion to associate by itself. */
+    const val SUGGESTION_WAIT_MS = 6_000L
+    /** System "Connect to network" dialog timeout (specifier path). */
+    const val SPECIFIER_TIMEOUT_MS = 15_000
+    /** DHCP settle time after the specifier path reports connected. */
+    const val POST_SPECIFIER_WAIT_MS = 6_000L
+    /** Per-candidate TCP connect timeout while reaching the host. */
+    const val DIAL_TIMEOUT_MS = 6_000
 
     private lateinit var appContext: Context
 
@@ -170,6 +185,7 @@ object SessionManager : PeerLink.Listener {
         if (!ensureWifiOn()) return
         joinToken = null
         issuePairingCode()
+        _state.update { it.copy(groupSsid = null, groupPassphrase = null, groupCredsFailed = false) }
         setPhase(SessionPhase.HOSTING, SessionRole.HOST)
         network.startServer(
             port = Protocol.DEFAULT_PORT,
@@ -213,11 +229,16 @@ object SessionManager : PeerLink.Listener {
                 val ssid = group?.networkName
                 val psk = group?.passphrase
                 if (!ssid.isNullOrEmpty() && !psk.isNullOrEmpty()) {
-                    _state.update { s -> s.copy(groupSsid = ssid, groupPassphrase = psk) }
+                    _state.update { s ->
+                        s.copy(groupSsid = ssid, groupPassphrase = psk, groupCredsFailed = false)
+                    }
                     return@launch
                 }
                 delay(400)
             }
+            // OEM would not hand over the credentials: tell the host screen
+            // so it can stop waiting and warn that auto-join is unavailable.
+            _state.update { it.copy(groupCredsFailed = true) }
         }
     }
 
@@ -273,6 +294,7 @@ object SessionManager : PeerLink.Listener {
             // Join it directly — no discovery list, no system invitation.
             stopDiscoveryLoop()
             setPhase(SessionPhase.CONNECTING, SessionRole.GUEST)
+            _state.update { it.copy(joinStep = "Preparing to join the host's network…") }
             scope.launch { joinHostNetwork(ssid, psk) }
             return
         }
@@ -286,27 +308,148 @@ object SessionManager : PeerLink.Listener {
      * group owner → normal pairing handshake on top.
      */
     private suspend fun joinHostNetwork(ssid: String, psk: String) {
-        if (!addWifiNetwork(ssid, psk)) {
-            failJoin("Couldn't prepare to join the host's network. Check Wi-Fi is on and retry.")
-            return
+        // Step 1: hand the credentials to Android (silent suggestion on
+        // Android 10+, forced connect on 8–9).
+        setJoinStep("Offering ${ssid} to Android…")
+        val offered = addWifiNetwork(ssid, psk)
+        var boundNetwork: Network? = null
+
+        // Step 2: give the silent path a short window to associate.
+        var associated = offered && awaitWifiConnection(ssid, SUGGESTION_WAIT_MS)
+
+        // Step 3: force it — a system "Connect to <network>" prompt (the
+        // password is pre-filled from the QR; the user only taps Connect).
+        // This is the fallback when the silent suggestion is ignored
+        // (common while another Wi-Fi with internet stays preferred) or
+        // when the user has not approved suggestions for this app.
+        if (!associated && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            setJoinStep("Approve the \"Connect\" prompt to join ${ssid}…")
+            boundNetwork = joinViaSpecifier(ssid, psk, SPECIFIER_TIMEOUT_MS)
+            if (boundNetwork != null) {
+                associated = awaitWifiConnection(ssid, POST_SPECIFIER_WAIT_MS)
+            }
         }
-        if (!awaitWifiConnection(ssid, WIFI_JOIN_TIMEOUT_MS)) {
+
+        if (!associated) {
             failJoin(
                 "Couldn't join the host's temporary network. " +
-                    "Make sure Wi-Fi is on and the host is still hosting, then retry."
+                    "Check Wi-Fi is on, approve the network prompt, and make sure " +
+                    "the host is still hosting — then retry."
             )
             return
         }
-        try {
-            val target = gatewayAddress()
-                ?: java.net.InetAddress.getByName(GO_FALLBACK_ADDRESS)
-            val socket = network.connectSocket(target, Protocol.DEFAULT_PORT, 8_000)
-            startLinkAsGuest(socket)
-        } catch (e: Exception) {
+
+        // Step 4: reach the host over the joined network.
+        setJoinStep("Network joined — reaching the host…")
+        val socket = dialHost(boundNetwork) ?: run {
             failJoin(
                 "Joined the network but couldn't reach the host. " +
                     "Make sure it is still hosting, then retry."
             )
+            return
+        }
+        setJoinStep("Pairing securely…")
+        startLinkAsGuest(socket)
+    }
+
+    private fun setJoinStep(text: String) {
+        _state.update { it.copy(joinStep = text) }
+    }
+
+    /**
+     * Tries every plausible address of the host on the joined network and
+     * returns the first socket that accepts a TCP connection.
+     */
+    private fun dialHost(boundNetwork: Network?): Socket? {
+        val candidates = LinkedHashMap<String, java.net.InetAddress>()
+        gatewayAddress(boundNetwork)?.let { candidates[it.hostAddress ?: ""] = it }
+        runCatching { java.net.InetAddress.getByName(GO_FALLBACK_ADDRESS) }
+            .getOrNull()?.let { candidates[it.hostAddress ?: ""] = it }
+        if (boundNetwork == null) {
+            gatewayAddress(null)?.let { candidates[it.hostAddress ?: ""] = it }
+        }
+        for (address in candidates.values) {
+            try {
+                if (boundNetwork != null) {
+                    val s = boundNetwork.socketFactory.createSocket()
+                    try {
+                        s.connect(
+                            java.net.InetSocketAddress(address, Protocol.DEFAULT_PORT),
+                            DIAL_TIMEOUT_MS
+                        )
+                        s.tcpNoDelay = true
+                        s.soTimeout = DIAL_TIMEOUT_MS
+                        return s
+                    } catch (e: Exception) {
+                        try {
+                            s.close()
+                        } catch (ignored: Exception) {
+                            // ignore
+                        }
+                        throw e
+                    }
+                }
+                return network.connectSocket(address, Protocol.DEFAULT_PORT, DIAL_TIMEOUT_MS)
+            } catch (e: Exception) {
+                // try the next candidate
+            }
+        }
+        return null
+    }
+
+    /**
+     * Forces a connection to the exact network via WifiNetworkSpecifier:
+     * Android shows its own "Connect to network" dialog with the password
+     * pre-filled (never displayed) and, on accept, associates immediately.
+     * Returns the bound [Network] or null when declined / timed out.
+     */
+    private suspend fun joinViaSpecifier(
+        ssid: String,
+        psk: String,
+        timeoutMs: Int
+    ): Network? {
+        // The specifier API is Android 10+; guard here (not only at the
+        // call site) so lint can see it under minSdk 26.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        val cm = context.getSystemService(ConnectivityManager::class.java) ?: return null
+        val specifier = try {
+            WifiNetworkSpecifier.Builder()
+                .setSsid(ssid)
+                .setWpa2Passphrase(psk)
+                .build()
+        } catch (e: Exception) {
+            return null
+        }
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
+            .setNetworkSpecifier(specifier)
+            .build()
+        val mainHandler = Handler(Looper.getMainLooper())
+        return suspendCancellableCoroutine { cont ->
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    runCatching { cm.unregisterNetworkCallback(this) }
+                    if (cont.isActive) cont.resume(network)
+                }
+
+                override fun onUnavailable() {
+                    runCatching { cm.unregisterNetworkCallback(this) }
+                    if (cont.isActive) cont.resume(null)
+                }
+            }
+            // Register from the main looper — callbacks are delivered on the
+            // registering thread's looper, and our scope runs on IO threads.
+            mainHandler.post {
+                try {
+                    cm.requestNetwork(request, callback, timeoutMs)
+                } catch (e: Exception) {
+                    if (cont.isActive) cont.resume(null)
+                }
+            }
+            cont.invokeOnCancellation {
+                mainHandler.post { runCatching { cm.unregisterNetworkCallback(callback) } }
+            }
         }
     }
 
@@ -378,12 +521,17 @@ object SessionManager : PeerLink.Listener {
         return false
     }
 
-    /** The address of whoever hands out IPs on the network we just joined. */
-    private fun gatewayAddress(): java.net.InetAddress? {
+    /**
+     * The address of whoever hands out IPs on [network] (or on the active
+     * network when null). Used to find the host on the joined network —
+     * the active network can still be a home router with internet, so an
+     * explicit network is preferred when we have one.
+     */
+    private fun gatewayAddress(network: Network?): java.net.InetAddress? {
         return try {
             val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-            val active = cm.activeNetwork ?: return null
-            val lp = cm.getLinkProperties(active) ?: return null
+            val target = network ?: cm.activeNetwork ?: return null
+            val lp = cm.getLinkProperties(target) ?: return null
             lp.routes.firstOrNull { it.isDefaultRoute }?.gateway
         } catch (e: Exception) {
             null
