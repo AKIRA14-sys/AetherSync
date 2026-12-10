@@ -65,14 +65,29 @@ class PeerLink(
             // Reject expired pairing codes before any crypto work.
             throw HandshakeException("pairing code expired")
         }
-        val establishedChannel = SecureChannel.handshake(socket, role, localName, pairingCode)
-        channel = establishedChannel
-        startApprovalTimer()
-        // Both sides announce themselves; the human approval happens on top.
-        sendControl(ControlMessage("PAIR", mapOf("name" to localName)))
-        Thread({ readerLoop(establishedChannel) }, "swipedrop-reader").also {
-            it.isDaemon = true
-            it.start()
+        try {
+            val establishedChannel = SecureChannel.handshake(socket, role, localName, pairingCode)
+            synchronized(this) { channel = establishedChannel }
+            startApprovalTimer()
+            // Both sides announce themselves; the human approval happens on top.
+            sendControl(ControlMessage("PAIR", mapOf("name" to localName)))
+            Thread({ readerLoop(establishedChannel) }, "swipedrop-reader").also {
+                it.isDaemon = true
+                it.start()
+            }
+        } catch (e: Exception) {
+            // Handshake failed before the channel/timer existed: tear down the
+            // socket and timer so nothing leaks.
+            cancelApprovalTimer()
+            try {
+                socket.close()
+            } catch (ignored: IOException) {
+                // ignore
+            }
+            if (!ended.getAndSet(true)) {
+                listener.onSessionEnded("handshake failed: ${e.message}")
+            }
+            throw e
         }
     }
 
@@ -83,7 +98,11 @@ class PeerLink(
         maybeEstablish()
     }
 
-    /** The human declined (or we time out / hit an error). */
+    /**
+     * The human declined (or we time out / hit an error). If the handshake
+     * has not produced a channel yet the decline cannot be sent over the
+     * wire; the socket is still closed so the peer sees the drop.
+     */
     fun decline(reason: String = "declined") {
         if (ended.get()) return
         sendControl(ControlMessage("DECLINE", mapOf("reason" to reason)))
@@ -92,7 +111,7 @@ class PeerLink(
 
     /** Sends an encrypted control message. No-op after close. */
     fun sendControl(message: ControlMessage) {
-        val c = channel ?: return
+        val c = synchronized(this) { channel } ?: return
         if (closed) return
         try {
             c.writeControl(message)
@@ -103,7 +122,7 @@ class PeerLink(
 
     /** Sends one encrypted file-data frame (Stage 3 transfer pipeline). */
     fun sendData(payload: ByteArray) {
-        val c = channel ?: return
+        val c = synchronized(this) { channel } ?: return
         if (closed) return
         try {
             c.writeFrame(byteArrayOf(SecureChannel.DATA_BYTE) + payload)
@@ -191,25 +210,31 @@ class PeerLink(
             java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r ->
                 Thread(r, "swipedrop-approval-timer").apply { isDaemon = true }
             }
-        approvalTimer = executor
-        approvalTimerTask = executor.schedule(
-            {
-                if (!established && !closed) {
-                    sendControl(ControlMessage("DECLINE", mapOf("reason" to "approval timeout")))
-                    close("approval timeout")
-                }
-            },
-            approvalTimeoutMillis,
-            TimeUnit.MILLISECONDS
-        )
+        synchronized(timerLock) {
+            approvalTimer = executor
+            approvalTimerTask = executor.schedule(
+                {
+                    if (!established && !closed) {
+                        sendControl(ControlMessage("DECLINE", mapOf("reason" to "approval timeout")))
+                        close("approval timeout")
+                    }
+                },
+                approvalTimeoutMillis,
+                TimeUnit.MILLISECONDS
+            )
+        }
     }
 
     private fun cancelApprovalTimer() {
-        approvalTimerTask?.cancel(false)
-        approvalTimer?.shutdown()
-        approvalTimerTask = null
-        approvalTimer = null
+        synchronized(timerLock) {
+            approvalTimerTask?.cancel(false)
+            approvalTimer?.shutdown()
+            approvalTimerTask = null
+            approvalTimer = null
+        }
     }
+
+    private val timerLock = Any()
 
     companion object {
         const val APPROVAL_TIMEOUT_MS = 45_000L
