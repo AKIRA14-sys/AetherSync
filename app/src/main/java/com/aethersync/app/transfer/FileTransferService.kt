@@ -1,6 +1,7 @@
 package com.aethersync.app.transfer
 
 import com.aethersync.app.protocol.Protocol
+import java.io.BufferedInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -82,7 +83,7 @@ object FileTransferService {
 
     /** Recomputes a hash from disk — used when a receive was resumed. */
     fun hashFile(file: java.io.File): HashResult =
-        hashStream(java.io.FileInputStream(file))
+        hashStream(BufferedInputStream(java.io.FileInputStream(file), CHUNK_SIZE))
 
     fun toHex(bytes: ByteArray): String = buildString(bytes.size * 2) {
         for (b in bytes) {
@@ -97,6 +98,10 @@ object FileTransferService {
 
     /**
      * Streams [input] through [sendData] as chunks until EOF.
+     *
+     * The send buffer is reused across chunks ([sendData] receives a slice
+     * copy only for the final partial chunk), so large files do not allocate
+     * a fresh 64 KiB array per chunk.
      *
      * @param totalSize expected bytes (for progress); <= 0 means unknown.
      * @param isCancelled polled between chunks — returns non-null when the
