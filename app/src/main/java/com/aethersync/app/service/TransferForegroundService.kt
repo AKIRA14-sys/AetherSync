@@ -44,6 +44,13 @@ class TransferForegroundService : Service() {
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         createChannels()
 
+        // startForegroundService() requires startForeground() within a few
+        // seconds even when there is nothing to show yet — promote immediately
+        // with a neutral notification, then refine it from state.
+        if (!foreground) {
+            enterForeground()
+        }
+
         scope.launch {
             SessionManager.state.collectLatest { state ->
                 val active = state.transfers.any {
@@ -80,6 +87,11 @@ class TransferForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Re-assert foreground status on every start (startForegroundService
+        // contract) — no-op when already foreground.
+        if (!foreground) {
+            enterForeground()
+        }
         when (intent?.action) {
             ACTION_CANCEL_ALL -> {
                 SessionManager.state.value.transfers
@@ -125,7 +137,8 @@ class TransferForegroundService : Service() {
             if (previous == null || previous == transfer.status) continue
             if (transfer.status == SessionStatus.COMPLETED) {
                 notificationManager.notify(
-                    summaryId(transfer.fileId),
+                    summaryTag(transfer.fileId),
+                    SUMMARY_NOTIFICATION_ID,
                     summaryNotification(
                         title = if (transfer.direction == com.aethersync.app.model.TransferDirection.SEND) {
                             "Sent ${transfer.fileName}"
@@ -140,7 +153,8 @@ class TransferForegroundService : Service() {
                 transfer.status == SessionStatus.CANCELLED
             ) {
                 notificationManager.notify(
-                    summaryId(transfer.fileId),
+                    summaryTag(transfer.fileId),
+                    SUMMARY_NOTIFICATION_ID,
                     summaryNotification(
                         title = if (transfer.status == SessionStatus.FAILED) {
                             "Transfer failed: ${transfer.fileName}"
@@ -236,8 +250,12 @@ class TransferForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-    private fun summaryId(fileId: String): Int =
-        1_000 + (fileId.hashCode().and(0x3FFF))
+    /**
+     * Per-file tag keeps distinct transfers in distinct notification slots
+     * (no hash-collision overwrites); they share one numeric id since the
+     * tag disambiguates.
+     */
+    private fun summaryTag(fileId: String): String = "summary_$fileId"
 
     private fun createChannels() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -260,8 +278,12 @@ class TransferForegroundService : Service() {
 
     companion object {
         private const val NOTIFICATION_ID = 42
+        private const val SUMMARY_NOTIFICATION_ID = 44
         private const val CHANNEL_TRANSFERS = "swipedrop_transfers"
         const val CHANNEL_ALERTS = "swipedrop_alerts"
+        /** Single alert slot for new-message notifications (updated in place). */
+        private const val NEW_MESSAGE_NOTIFICATION_ID = 43
+        private const val NEW_MESSAGE_TAG = "swipedrop_chat"
 
         /**
          * Stage 8 pocket alert: tells you a message arrived WITHOUT ever
@@ -272,13 +294,14 @@ class TransferForegroundService : Service() {
             try {
                 val nm = context.getSystemService(android.app.NotificationManager::class.java)
                     ?: return
-                // Channel is created with the service; recreate is idempotent.
+                // Channel is created with the service; recreate is idempotent
+                // and uses the SAME description as createChannels().
                 nm.createNotificationChannel(
                     android.app.NotificationChannel(
                         CHANNEL_ALERTS,
-                        "SwipeDrop alerts",
+                        "Transfer results",
                         android.app.NotificationManager.IMPORTANCE_DEFAULT
-                    )
+                    ).apply { description = "Completion and failure alerts" }
                 )
                 val openIntent = PendingIntent.getActivity(
                     context, 99,
@@ -294,7 +317,7 @@ class TransferForegroundService : Service() {
                     .setAutoCancel(true)
                     .setContentIntent(openIntent)
                     .build()
-                nm.notify("swipedrop_chat", 43, notification)
+                nm.notify(NEW_MESSAGE_TAG, NEW_MESSAGE_NOTIFICATION_ID, notification)
             } catch (e: Exception) {
                 // Missing POST_NOTIFICATIONS or a weird OEM — never crash chat.
             }

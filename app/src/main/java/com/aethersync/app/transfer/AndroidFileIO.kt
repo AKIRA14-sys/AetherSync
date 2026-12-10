@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.util.Log
 import androidx.core.content.ContextCompat
 import android.Manifest
 import android.content.pm.PackageManager
@@ -152,7 +153,10 @@ class AndroidIncomingSink(
 
         fun incomingDir(context: Context): File {
             val dir = File(context.getExternalFilesDir(null) ?: context.filesDir, "incoming")
-            if (!dir.exists()) dir.mkdirs()
+            if (!dir.exists() && !dir.mkdirs()) {
+                Log.w("SwipeDrop_IO", "cannot create incoming dir ${dir.absolutePath}")
+                // Writes into it will fail loudly later with a real reason.
+            }
             return dir
         }
 
@@ -163,7 +167,9 @@ class AndroidIncomingSink(
 
 /**
  * Returns [name], or "base (1).ext", "base (2).ext"… until it is free.
- * Pure function — unit tested.
+ * Pure function — unit tested. The final uniqueness check happens at
+ * creation time (rename/insert); a lost race produces a unique-name retry
+ * upstream rather than a silent overwrite.
  */
 fun uniqueName(existing: Collection<String>, name: String): String {
     if (name !in existing) return name

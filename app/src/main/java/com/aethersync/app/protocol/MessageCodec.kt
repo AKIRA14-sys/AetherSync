@@ -43,6 +43,9 @@ data class ControlMessage(
         /** Maximum length of one encoded control line (bytes). */
         const val MAX_LINE_BYTES = 16 * 1024
 
+        /** Maximum number of key=value fields per line (hostile-input bound). */
+        const val MAX_FIELDS = 32
+
         fun decode(line: String): ControlMessage? {
             val parts = line.split(' ')
             if (parts.size < 2) return null
@@ -50,6 +53,7 @@ data class ControlMessage(
             val type = parts[1]
             if (type.isEmpty() || type.length > 32) return null
             if (parts.size == 2) return ControlMessage(type)
+            if (parts.size - 2 > MAX_FIELDS) return null
 
             val fields = LinkedHashMap<String, String>(parts.size - 2)
             for (i in 2 until parts.size) {
@@ -57,13 +61,17 @@ data class ControlMessage(
                 val idx = token.indexOf('=')
                 if (idx <= 0) return null
                 val key = token.substring(0, idx)
-                val raw = token.substring(idx + 1)
-                val value = try {
-                    String(BASE64_DECODER.decode(raw), Charsets.UTF_8)
-                } catch (e: IllegalArgumentException) {
-                    return null
+                if (key !in fields) {
+                    // First occurrence wins; duplicates are ignored instead of
+                    // silently overwriting (last-wins is attacker-friendly).
+                    val raw = token.substring(idx + 1)
+                    val value = try {
+                        String(BASE64_DECODER.decode(raw), Charsets.UTF_8)
+                    } catch (e: IllegalArgumentException) {
+                        return null
+                    }
+                    fields[key] = value
                 }
-                fields[key] = value
             }
             return ControlMessage(type, fields)
         }

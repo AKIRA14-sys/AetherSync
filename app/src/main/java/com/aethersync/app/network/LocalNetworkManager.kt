@@ -5,9 +5,11 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.location.LocationManager
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pDevice
 import android.net.wifi.p2p.WifiP2pManager
+import android.os.Build
 import android.os.Looper
 import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -32,6 +34,8 @@ data class P2pConnectionInfo(
  *  - a broadcast receiver exposing peers / connection state as StateFlows
  *  - peer discovery, connect, group creation and teardown
  *  - a stoppable TCP server (host role) and a TCP dial helper (guest role)
+ *  - a location-services pre-check: on every Android version discovery
+ *    fails silently (error code 0) when location services are off
  *
  * All permission-gated calls are made from the UI layer after the matching
  * runtime permission has been granted; the suppressions below document that
@@ -61,6 +65,7 @@ class LocalNetworkManager(context: Context) {
     val thisDevice: StateFlow<WifiP2pDevice?> = _thisDevice.asStateFlow()
 
     private var receiver: BroadcastReceiver? = null
+    private val serverLock = Any()
     private var serverSocket: ServerSocket? = null
     @Volatile private var serverWanted = false
 
@@ -89,14 +94,26 @@ class LocalNetworkManager(context: Context) {
                     WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> refreshPeers()
                     WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> refreshConnection()
                     WifiP2pManager.WIFI_P2P_THIS_DEVICE_CHANGED_ACTION -> {
-                        @Suppress("DEPRECATION")
-                        _thisDevice.value =
+                        _thisDevice.value = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            intent.getParcelableExtra(
+                                WifiP2pManager.EXTRA_WIFI_P2P_DEVICE,
+                                WifiP2pDevice::class.java
+                            )
+                        } else {
+                            @Suppress("DEPRECATION")
                             intent.getParcelableExtra(WifiP2pManager.EXTRA_WIFI_P2P_DEVICE)
+                        }
                     }
                 }
             }
         }
-        appContext.registerReceiver(r, filter)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            // These are protected system broadcasts; NOT_EXPORTED is still the
+            // correct, lint-clean registration on targetSdk 34+.
+            appContext.registerReceiver(r, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            appContext.registerReceiver(r, filter)
+        }
         receiver = r
     }
 
@@ -115,8 +132,37 @@ class LocalNetworkManager(context: Context) {
 
     // ------------------------------------------------------------- discovery
 
+    /**
+     * True when location services are enabled system-wide. Wi-Fi Direct
+     * discovery silently fails (onFailure reason=0, no peers ever delivered)
+     * when the device-level location toggle is off, regardless of app
+     * permissions — surface this to the user before they conclude the app
+     * is broken.
+     */
+    fun isLocationEnabled(): Boolean {
+        val lm = appContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+            ?: return false
+        return try {
+            lm.isProviderEnabled(LocationManager.GPS_PROVIDER) ||
+                lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /** True when a discovery attempt can plausibly succeed right now. */
+    fun canDiscover(): Boolean = _p2pEnabled.value && isLocationEnabled()
+
     @SuppressLint("MissingPermission") // enforced: UI requests NEARBY_WIFI_DEVICES/ACCESS_FINE_LOCATION first
     fun discoverPeers(onResult: (Boolean) -> Unit) {
+        if (!canDiscover()) {
+            Log.w(
+                TAG,
+                "discoverPeers blocked: wifiP2p=${_p2pEnabled.value} location=${isLocationEnabled()}"
+            )
+            onResult(false)
+            return
+        }
         manager.discoverPeers(channel, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
                 refreshPeers()
@@ -164,6 +210,11 @@ class LocalNetworkManager(context: Context) {
 
     @SuppressLint("MissingPermission") // enforced: UI requests NEARBY_WIFI_DEVICES/ACCESS_FINE_LOCATION first
     fun connectToPeer(device: WifiP2pDevice, onResult: (Boolean) -> Unit) {
+        if (!isLocationEnabled()) {
+            Log.w(TAG, "connectToPeer blocked: location services off")
+            onResult(false)
+            return
+        }
         val config = WifiP2pConfig().apply { deviceAddress = device.deviceAddress }
         manager.connect(channel, config, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
@@ -180,6 +231,11 @@ class LocalNetworkManager(context: Context) {
     /** Host role: creates the group (this device becomes the group owner). */
     @SuppressLint("MissingPermission") // enforced: UI requests NEARBY_WIFI_DEVICES/ACCESS_FINE_LOCATION first
     fun createGroup(onResult: (Boolean) -> Unit) {
+        if (!isLocationEnabled()) {
+            Log.w(TAG, "createGroup blocked: location services off")
+            onResult(false)
+            return
+        }
         manager.createGroup(channel, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
                 refreshConnection()
@@ -236,18 +292,30 @@ class LocalNetworkManager(context: Context) {
                     reuseAddress = true
                     bind(java.net.InetSocketAddress(port))
                 }
-                if (!serverWanted) {
-                    server.close()
-                    return@Thread
+                // Publish the socket BEFORE the stop check so a concurrent
+                // stopServer() can always close it (no orphaned accept loop).
+                synchronized(serverLock) {
+                    if (!serverWanted) {
+                        try {
+                            server.close()
+                        } catch (ignored: IOException) {
+                            // ignore
+                        }
+                        return@Thread
+                    }
+                    serverSocket = server
                 }
-                serverSocket = server
-                while (!server.isClosed) {
-                    val client = server.accept()
+                while (!server.isClosed && serverWanted) {
+                    val client = try {
+                        server.accept()
+                    } catch (e: IOException) {
+                        break // closed by stopServer() or real failure
+                    }
                     client.tcpNoDelay = true
                     onConnection(client)
                 }
             } catch (e: IOException) {
-                val active = serverSocket
+                val active = synchronized(serverLock) { serverSocket }
                 if (serverWanted && active != null && !active.isClosed) {
                     Log.e(TAG, "server error: ${e.message}")
                     onError(e)
@@ -259,12 +327,16 @@ class LocalNetworkManager(context: Context) {
     @Synchronized
     fun stopServer() {
         serverWanted = false
+        val server = synchronized(serverLock) {
+            val s = serverSocket
+            serverSocket = null
+            s
+        }
         try {
-            serverSocket?.close()
+            server?.close()
         } catch (e: IOException) {
             // ignore
         }
-        serverSocket = null
     }
 
     /**
