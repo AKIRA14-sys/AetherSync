@@ -32,13 +32,18 @@ class HandshakeException(message: String, cause: Throwable? = null) : IOExceptio
  * K = PBKDF2-HMAC-SHA256(pairingCode, fixed salt, PBKDF2_ITERATIONS).
  * Deriving the MAC key through a slow KDF makes offline brute force of the
  * 6-digit code from captured HELLO frames far more expensive than using the
- * raw code directly as the HMAC key.
+ * raw code directly as the HMAC key. 600,000 iterations follows the OWASP
+ * Password Storage Cheat Sheet recommendation for PBKDF2-HMAC-SHA256.
  *
  * Key confirmation: after the ECDH each side proves possession of the
  * derived session key before any data flows (FINISHED frames, HMAC over the
  * transcript with a confirmation key separate from the traffic key).
  *
- * Session keys: ECDH P-256 -> HKDF-SHA256(salt = nonceC||nonceS) -> AES-256-GCM.
+ * Session keys: ECDH P-256 -> HKDF-SHA256(salt = nonceC||nonceS,
+ * info = protocol label + both public keys) -> AES-256-GCM. Binding both
+ * public keys into the derivation ties the session key to the exact
+ * handshake peers (per Android Keystore ECDH guidance), blocking unknown
+ * key-share style confusion between parallel sessions.
  * Every frame after the handshake is a fresh random-nonce AES-GCM message,
  * so tampering or replay breaks authentication and the frame is rejected.
  *
@@ -130,10 +135,11 @@ class SecureChannel private constructor(
 
         /**
          * PBKDF2 hardening for the pairing-code MAC key. The salt is fixed
-         * (both sides must agree before any exchange) but iterations still
-         * make offline guessing of the 6-digit code expensive.
+         * (both sides must agree before any exchange) but the iteration count
+         * makes offline guessing of the 6-digit code expensive. 600,000 is
+         * the OWASP-recommended work factor for PBKDF2-HMAC-SHA256.
          */
-        const val PBKDF2_ITERATIONS = 60_000
+        const val PBKDF2_ITERATIONS = 600_000
         private const val PBKDF2_SALT = "SwipeDrop-v1-pairing-salt"
 
         private val random = SecureRandom()
@@ -260,7 +266,16 @@ class SecureChannel private constructor(
                 HandshakeRole.CLIENT -> nonce + peerNonce
                 HandshakeRole.SERVER -> peerNonce + nonce
             }
-            val sessionKey = hkdfSha256(agreementBytes, salt, INFO, 32)
+            // Bind both public keys into the derivation so the session key is
+            // tied to the exact handshake peers, not just the raw ECDH output.
+            val info = buildString {
+                append(INFO)
+                append('|')
+                append(b64(publicKeyBytes))
+                append('|')
+                append(b64(peerPublicBytes))
+            }
+            val sessionKey = hkdfSha256(agreementBytes, salt, info, 32)
 
             // ---- Key confirmation (FINISHED): each side proves possession of
             // the session key over the full transcript before data flows.
@@ -311,6 +326,8 @@ class SecureChannel private constructor(
         /**
          * PBKDF2-HMAC-SHA256 stretch of the human pairing code into a
          * 32-byte HMAC key. Deterministic so both peers derive the same key.
+         * Note: the 600k iterations add roughly a second on mid-range
+         * hardware — the deliberate cost that protects a 6-digit code.
          */
         internal fun derivedPairingKey(pairingCode: String): ByteArray {
             val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
