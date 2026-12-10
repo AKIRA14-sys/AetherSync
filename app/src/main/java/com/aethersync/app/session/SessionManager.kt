@@ -594,7 +594,12 @@ object SessionManager : PeerLink.Listener {
             return
         }
         setPhase(SessionPhase.CONNECTING)
-        stopDiscoveryLoop()
+        // NOTE: do NOT stop discovery here. Stopping peer discovery right
+        // before connect() races the provision-discovery exchange on some
+        // devices and the invitation never reaches the host — which showed
+        // up as a silent "Connection timed out" on the joining phone. The
+        // discovery loop keeps running for guests in CONNECTING (see
+        // startDiscoveryLoop) and stops itself once the session is up.
         network.connectToPeer(device) { ok ->
             if (!ok) {
                 setError("Could not connect to ${peer.name}. Refresh and try again.")
@@ -623,9 +628,12 @@ object SessionManager : PeerLink.Listener {
                 startLinkAsGuest(socket)
             } catch (e: Exception) {
                 if (_state.value.phase == SessionPhase.CONNECTING) {
+                    val p2pState = if (network.p2pEnabled.value) "on" else "OFF"
                     setError(
-                        "Connection timed out — make sure the other device accepted " +
-                            "the Wi-Fi Direct invitation."
+                        "Connection timed out (Wi-Fi Direct: $p2pState). The system " +
+                            "invitation is not reaching the other phone — go back and " +
+                            "SCAN the host's QR instead. Scanning joins the network " +
+                            "automatically, with no invitation needed."
                     )
                     setPhase(SessionPhase.DISCOVERING, SessionRole.GUEST)
                     startDiscoveryLoop()
@@ -848,7 +856,14 @@ object SessionManager : PeerLink.Listener {
         discoveryJob = scope.launch {
             while (isActive) {
                 val phase = _state.value.phase
-                if (phase != SessionPhase.DISCOVERING && phase != SessionPhase.HOSTING) break
+                val guestConnecting = phase == SessionPhase.CONNECTING &&
+                    _state.value.role == SessionRole.GUEST
+                if (phase != SessionPhase.DISCOVERING &&
+                    phase != SessionPhase.HOSTING &&
+                    !guestConnecting
+                ) {
+                    break
+                }
                 network.discoverPeers { }
                 delay(DISCOVERY_INTERVAL_MS)
             }
