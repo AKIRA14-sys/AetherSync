@@ -5,6 +5,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.location.LocationManager
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pDevice
 import android.net.wifi.p2p.WifiP2pManager
@@ -33,6 +34,8 @@ data class P2pConnectionInfo(
  *  - a broadcast receiver exposing peers / connection state as StateFlows
  *  - peer discovery, connect, group creation and teardown
  *  - a stoppable TCP server (host role) and a TCP dial helper (guest role)
+ *  - a location-services pre-check: on every Android version discovery
+ *    fails silently (error code 0) when location services are off
  *
  * All permission-gated calls are made from the UI layer after the matching
  * runtime permission has been granted; the suppressions below document that
@@ -129,8 +132,37 @@ class LocalNetworkManager(context: Context) {
 
     // ------------------------------------------------------------- discovery
 
+    /**
+     * True when location services are enabled system-wide. Wi-Fi Direct
+     * discovery silently fails (onFailure reason=0, no peers ever delivered)
+     * when the device-level location toggle is off, regardless of app
+     * permissions — surface this to the user before they conclude the app
+     * is broken.
+     */
+    fun isLocationEnabled(): Boolean {
+        val lm = appContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+            ?: return false
+        return try {
+            lm.isProviderEnabled(LocationManager.GPS_PROVIDER) ||
+                lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /** True when a discovery attempt can plausibly succeed right now. */
+    fun canDiscover(): Boolean = _p2pEnabled.value && isLocationEnabled()
+
     @SuppressLint("MissingPermission") // enforced: UI requests NEARBY_WIFI_DEVICES/ACCESS_FINE_LOCATION first
     fun discoverPeers(onResult: (Boolean) -> Unit) {
+        if (!canDiscover()) {
+            Log.w(
+                TAG,
+                "discoverPeers blocked: wifiP2p=${_p2pEnabled.value} location=${isLocationEnabled()}"
+            )
+            onResult(false)
+            return
+        }
         manager.discoverPeers(channel, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
                 refreshPeers()
@@ -178,6 +210,11 @@ class LocalNetworkManager(context: Context) {
 
     @SuppressLint("MissingPermission") // enforced: UI requests NEARBY_WIFI_DEVICES/ACCESS_FINE_LOCATION first
     fun connectToPeer(device: WifiP2pDevice, onResult: (Boolean) -> Unit) {
+        if (!isLocationEnabled()) {
+            Log.w(TAG, "connectToPeer blocked: location services off")
+            onResult(false)
+            return
+        }
         val config = WifiP2pConfig().apply { deviceAddress = device.deviceAddress }
         manager.connect(channel, config, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
@@ -194,6 +231,11 @@ class LocalNetworkManager(context: Context) {
     /** Host role: creates the group (this device becomes the group owner). */
     @SuppressLint("MissingPermission") // enforced: UI requests NEARBY_WIFI_DEVICES/ACCESS_FINE_LOCATION first
     fun createGroup(onResult: (Boolean) -> Unit) {
+        if (!isLocationEnabled()) {
+            Log.w(TAG, "createGroup blocked: location services off")
+            onResult(false)
+            return
+        }
         manager.createGroup(channel, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
                 refreshConnection()
