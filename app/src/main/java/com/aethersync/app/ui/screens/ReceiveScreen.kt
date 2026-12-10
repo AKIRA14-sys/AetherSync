@@ -207,6 +207,7 @@ fun ReceiveScreen(
             SessionPhase.DISCOVERING -> JoinPanel(
                 onRefresh = { SessionManager.refreshDiscovery() },
                 onCancel = { SessionManager.cancelJoin() },
+                onScan = { launchScanner() },
                 onConnect = { peer ->
                     withDiscoveryPermissions { SessionManager.connectToPeer(peer) }
                 }
@@ -306,8 +307,17 @@ private fun IdleChoice(
             if (!codeValid) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Caption(
-                    text = "Enter the host's code or scan its QR code first.",
+                    text = "Enter the host's code or scan its QR code first. " +
+                        "Scanning is recommended — it connects automatically.",
                     modifier = Modifier.fillMaxWidth()
+                )
+            } else {
+                Spacer(modifier = Modifier.height(8.dp))
+                Caption(
+                    text = "Tip: SCAN connects automatically; typing the code needs " +
+                        "the other phone to accept an invitation.",
+                    modifier = Modifier.fillMaxWidth(),
+                    color = AccentCyan
                 )
             }
         }
@@ -440,14 +450,30 @@ private fun HostPanel(
 private fun JoinPanel(
     onRefresh: () -> Unit,
     onCancel: () -> Unit,
+    onScan: () -> Unit,
     onConnect: (com.aethersync.app.model.PeerInfo) -> Unit
 ) {
     val sessionState by SessionManager.state.collectAsState()
 
     GlassPanel(modifier = Modifier.fillMaxWidth()) {
         Column {
+            // The reliable path first: scanning carries the network
+            // credentials and joins without any system invitation.
+            FuturisticButton(
+                text = "SCAN QR — JOINS AUTOMATICALLY",
+                color = AccentCyan,
+                onClick = onScan
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Caption(
+                text = "Scanning is the reliable way to connect: the QR carries " +
+                    "the host's temporary network, so no invitation popup is needed.",
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(modifier = Modifier.height(14.dp))
+
             Row(verticalAlignment = Alignment.CenterVertically) {
-                PanelLabel("NEARBY DEVICES", AccentCyan, modifier = Modifier.weight(1f))
+                PanelLabel("OR CONNECT BY CODE (INVITATION)", AccentCyan, modifier = Modifier.weight(1f))
                 Text(
                     text = "REFRESH",
                     color = MaterialTheme.colorScheme.onSurface,
@@ -459,6 +485,14 @@ private fun JoinPanel(
                         .padding(horizontal = 12.dp, vertical = 8.dp)
                 )
             }
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Caption(
+                text = "Connecting by code asks the other phone to accept a system " +
+                    "Wi-Fi Direct invitation. If nothing pops up over there, " +
+                    "go back and scan the QR instead.",
+                modifier = Modifier.fillMaxWidth()
+            )
             Spacer(modifier = Modifier.height(10.dp))
 
             if (sessionState.peers.isEmpty()) {
