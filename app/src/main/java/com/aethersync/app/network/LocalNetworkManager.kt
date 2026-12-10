@@ -8,6 +8,7 @@ import android.content.IntentFilter
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pDevice
 import android.net.wifi.p2p.WifiP2pManager
+import android.os.Build
 import android.os.Looper
 import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -61,6 +62,7 @@ class LocalNetworkManager(context: Context) {
     val thisDevice: StateFlow<WifiP2pDevice?> = _thisDevice.asStateFlow()
 
     private var receiver: BroadcastReceiver? = null
+    private val serverLock = Any()
     private var serverSocket: ServerSocket? = null
     @Volatile private var serverWanted = false
 
@@ -89,14 +91,26 @@ class LocalNetworkManager(context: Context) {
                     WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> refreshPeers()
                     WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> refreshConnection()
                     WifiP2pManager.WIFI_P2P_THIS_DEVICE_CHANGED_ACTION -> {
-                        @Suppress("DEPRECATION")
-                        _thisDevice.value =
+                        _thisDevice.value = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            intent.getParcelableExtra(
+                                WifiP2pManager.EXTRA_WIFI_P2P_DEVICE,
+                                WifiP2pDevice::class.java
+                            )
+                        } else {
+                            @Suppress("DEPRECATION")
                             intent.getParcelableExtra(WifiP2pManager.EXTRA_WIFI_P2P_DEVICE)
+                        }
                     }
                 }
             }
         }
-        appContext.registerReceiver(r, filter)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            // These are protected system broadcasts; NOT_EXPORTED is still the
+            // correct, lint-clean registration on targetSdk 34+.
+            appContext.registerReceiver(r, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            appContext.registerReceiver(r, filter)
+        }
         receiver = r
     }
 
@@ -236,18 +250,30 @@ class LocalNetworkManager(context: Context) {
                     reuseAddress = true
                     bind(java.net.InetSocketAddress(port))
                 }
-                if (!serverWanted) {
-                    server.close()
-                    return@Thread
+                // Publish the socket BEFORE the stop check so a concurrent
+                // stopServer() can always close it (no orphaned accept loop).
+                synchronized(serverLock) {
+                    if (!serverWanted) {
+                        try {
+                            server.close()
+                        } catch (ignored: IOException) {
+                            // ignore
+                        }
+                        return@Thread
+                    }
+                    serverSocket = server
                 }
-                serverSocket = server
-                while (!server.isClosed) {
-                    val client = server.accept()
+                while (!server.isClosed && serverWanted) {
+                    val client = try {
+                        server.accept()
+                    } catch (e: IOException) {
+                        break // closed by stopServer() or real failure
+                    }
                     client.tcpNoDelay = true
                     onConnection(client)
                 }
             } catch (e: IOException) {
-                val active = serverSocket
+                val active = synchronized(serverLock) { serverSocket }
                 if (serverWanted && active != null && !active.isClosed) {
                     Log.e(TAG, "server error: ${e.message}")
                     onError(e)
@@ -259,12 +285,16 @@ class LocalNetworkManager(context: Context) {
     @Synchronized
     fun stopServer() {
         serverWanted = false
+        val server = synchronized(serverLock) {
+            val s = serverSocket
+            serverSocket = null
+            s
+        }
         try {
-            serverSocket?.close()
+            server?.close()
         } catch (e: IOException) {
             // ignore
         }
-        serverSocket = null
     }
 
     /**
