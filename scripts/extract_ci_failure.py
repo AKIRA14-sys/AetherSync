@@ -6,16 +6,40 @@ Usage: extract_ci_failure.py <log-file>
 
 Never exits non-zero: it is only run on failure paths and must not mask
 the original Gradle exit code.
+
+Annotation budget: GitHub stores only the first ~12 annotations per step,
+so the most actionable payloads (failed tests, compile errors, lint
+errors) are emitted FIRST, each compactly joined into a single
+annotation; the full log dump comes last and may be dropped.
 """
 import sys
 from pathlib import Path
 
+MAX_ANN = 3500  # leave headroom under GitHub's ~4KB annotation cap
 
-def emitLintReports(emit) -> None:
-    """Parse app/build/**/lint-results*.xml and emit Error-severity issues."""
+
+def join_limited(items, sep="\n", limit=MAX_ANN):
+    """Join lines into one annotation body, truncating middle if needed."""
+    out = []
+    total = 0
+    for it in items:
+        if total + len(it) + len(sep) > limit:
+            out.append(f"...[{len(items) - len(out)} more omitted]...")
+            break
+        out.append(it)
+        total += len(it) + len(sep)
+    return sep.join(out)
+
+
+def emitLintReports(emit) -> int:
+    """Parse app/build/**/lint-results*.xml and emit Error-severity issues.
+
+    Returns the number of issues emitted.
+    """
     import glob
     import xml.etree.ElementTree as ET
 
+    count = 0
     for path in glob.glob("app/build/**/lint-results*.xml", recursive=True):
         try:
             tree = ET.parse(path)
@@ -33,6 +57,32 @@ def emitLintReports(emit) -> None:
                 line = loc.get("line") or ""
                 loc_txt = f"{f}:{line}: " if f else ""
             emit(f"{loc_txt}{iid}: {msg}")
+            count += 1
+    return count
+
+
+def failed_test_blocks(lines):
+    """Gradle prints 'Class > test FAILED' followed by indented detail."""
+    blocks = []
+    i = 0
+    while i < len(lines):
+        ln = lines[i]
+        if ln.rstrip().endswith(" FAILED") and ">" in ln:
+            block = [ln.strip()]
+            j = i + 1
+            while j < len(lines) and (
+                lines[j].startswith((" ", "\t")) or not lines[j].strip()
+            ):
+                if lines[j].strip():
+                    block.append(lines[j].strip())
+                if len(block) > 14:
+                    break
+                j += 1
+            blocks.append("\n".join(block))
+            i = j
+        else:
+            i += 1
+    return blocks
 
 
 def main() -> None:
@@ -56,83 +106,60 @@ def main() -> None:
         print("::error::" + text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
 
     lines = out.splitlines()
-    # Whole log as ONE annotation first — survives even if later, more
-    # granular annotations are capped or deduplicated away.
-    dump = out if len(out) <= 24000 else out[:12000] + "\n...[cut]...\n" + out[-12000:]
-    emit(f"=== FULL LOG ({path.name}, {len(lines)} lines, {path.stat().st_size} bytes) ===\n" + dump)
-    emit(f"{path.name}: {len(lines)} lines, {path.stat().st_size} bytes")
 
-    # Android lint details live in the XML report, not the console (the
-    # console only prints the FIRST error). Emit them immediately after the
-    # full log — GitHub stores only the first ~10 annotations, so entries
-    # appended at the end would be dropped.
+    # ------------------------------------------------------------------ #
+    # Order matters: only the first ~12 annotations are stored. Emit the
+    # most actionable, compact payloads first.
+    # ------------------------------------------------------------------ #
+
+    # 1. Failed unit tests (name + exception detail) — highest value.
+    failed_blocks = failed_test_blocks(lines)
+    if failed_blocks:
+        emit("FAILED TESTS:\n" + join_limited(failed_blocks, sep="\n\n"))
+
+    # 2. Kotlin compile errors (e: lines), merged into one annotation.
+    errors = [ln for ln in lines if ln.startswith("e: ")]
+    if errors:
+        emit("KOTLIN COMPILE ERRORS:\n" + join_limited(errors))
+
+    # 3. Android lint errors live in the XML report, not the console.
     emitLintReports(emit)
 
-    # Head of the log (progress banner + any early configuration errors).
-    for ln in [x for x in lines if x.strip()][:30]:
-        emit("HEAD| " + ln.strip()[:500])
+    # 4. "What went wrong" section (Gradle's own summary).
+    for i, ln in enumerate(lines):
+        if "What went wrong:" in ln:
+            extras = [x.strip() for x in lines[i + 1 : i + 12] if x.strip()]
+            if extras:
+                emit("WHAT WENT WRONG:\n" + join_limited(extras))
+            break
 
-    # Anything diagnostic anywhere in the log.
+    # 5. Diagnostic lines anywhere in the log (exceptions, causes, OOM…).
     import re as _re_anywhere
     diag = [
-        x for x in lines
+        x.strip()[:400]
+        for x in lines
         if _re_anywhere.search(
-            r"^e: |^w: .*error|Exception|What went wrong|Caused by|FAILURE|Kotlin compile|OutOfMemory|error:",
+            r"^e: |Exception|What went wrong|Caused by|FAILURE|OutOfMemory|error:",
             x,
         )
     ]
-    for ln in diag[:50]:
-        emit("DIAG| " + ln.strip()[:500])
+    if diag:
+        emit("DIAGNOSTICS:\n" + join_limited(diag[:40]))
 
-    # 1. Kotlin compile errors (e: lines)
-    errors = [ln for ln in out.splitlines() if ln.startswith("e: ")]
-    for ln in errors[:40]:
-        emit(ln)
-    if len(errors) > 40:
-        emit(f"... and {len(errors) - 40} more compile errors")
+    # 6. Whole log as one annotation LAST — most likely to be dropped by
+    #    the annotation cap, but present when budget allows.
+    dump = out if len(out) <= 24000 else out[:12000] + "\n...[cut]...\n" + out[-12000:]
+    emit(f"=== FULL LOG ({path.name}, {len(lines)} lines, {path.stat().st_size} bytes) ===\n" + dump)
 
-    # 2. Failed unit tests (Gradle prints "Class > test FAILED" followed by
-    # indented exception/stack lines) - capture name plus detail.
-    raw_lines = out.splitlines()
-    failed_blocks = []
-    i = 0
-    while i < len(raw_lines):
-        ln = raw_lines[i]
-        if ln.rstrip().endswith(" FAILED") and ">" in ln:
-            block = [ln.strip()]
-            j = i + 1
-            while j < len(raw_lines) and (
-                raw_lines[j].startswith((" ", "\t")) or not raw_lines[j].strip()
-            ):
-                if raw_lines[j].strip():
-                    block.append(raw_lines[j].strip())
-                if len(block) > 14:
-                    break
-                j += 1
-            failed_blocks.append("\n".join(block))
-            i = j
-        else:
-            i += 1
-    for block in failed_blocks[:20]:
-        emit(block)
-    failed_tests = [b.splitlines()[0] for b in failed_blocks]
+    # 7. Head of the log (progress banner + any early configuration errors)
+    #    and raw tail (compiler crashes, OOM, odd failures) as fallbacks.
+    head = [x for x in lines if x.strip()][:12]
+    if head:
+        emit("HEAD| " + " | ".join(x.strip()[:200] for x in head))
+    tail = [x for x in lines if x.strip()][-30:]
+    if tail:
+        emit("TAIL| " + " | ".join(x.strip()[:200] for x in tail))
 
-    # 3. "What went wrong" section
-    lines = out.splitlines()
-    for i, ln in enumerate(lines):
-        if "What went wrong:" in ln:
-            for extra in lines[i + 1 : i + 12]:
-                if extra.strip():
-                    emit(extra.strip())
-            break
-
-    # 4. Tail of the log (always — catches "What went wrong" variants and
-    #    lint summaries that do not match the patterns above).
-    # Raw tail: always show it so unusual failures (compiler crashes,
-    # OOM, configuration errors) are diagnosable even without e: lines.
-    tail = [ln for ln in lines if ln.strip()][-40:]
-    for ln in tail:
-        emit(ln.strip()[:500])
 
 if __name__ == "__main__":
     try:

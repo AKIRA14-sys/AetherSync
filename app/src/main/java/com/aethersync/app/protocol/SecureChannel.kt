@@ -268,12 +268,24 @@ class SecureChannel private constructor(
             }
             // Bind both public keys into the derivation so the session key is
             // tied to the exact handshake peers, not just the raw ECDH output.
+            // The order MUST be canonical (client pub first): binding them
+            // "own key first" derives a different info string on each side,
+            // so the two sides get different session keys and key
+            // confirmation fails on every handshake.
+            val clientPub = when (role) {
+                HandshakeRole.CLIENT -> publicKeyBytes
+                HandshakeRole.SERVER -> peerPublicBytes
+            }
+            val serverPub = when (role) {
+                HandshakeRole.CLIENT -> peerPublicBytes
+                HandshakeRole.SERVER -> publicKeyBytes
+            }
             val info = buildString {
                 append(INFO)
                 append('|')
-                append(b64(publicKeyBytes))
+                append(b64(clientPub))
                 append('|')
-                append(b64(peerPublicBytes))
+                append(b64(serverPub))
             }
             val sessionKey = hkdfSha256(agreementBytes, salt, info, 32)
 

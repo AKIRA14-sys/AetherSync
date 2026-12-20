@@ -186,12 +186,13 @@ class TransferFlowTest {
             threads += thread { runCatching { linkA.start() } }
             threads += thread { runCatching { linkB.start() } }
 
-            assertTrue("A ready", a.bridge.ready.await(5, TimeUnit.SECONDS))
-            assertTrue("B ready", b.bridge.ready.await(5, TimeUnit.SECONDS))
+            // 15s: the real PeerLink handshake runs PBKDF2 (600k) per side.
+            assertTrue("A ready", a.bridge.ready.await(15, TimeUnit.SECONDS))
+            assertTrue("B ready", b.bridge.ready.await(15, TimeUnit.SECONDS))
             linkA.approve()
             linkB.approve()
-            assertTrue("A established", a.bridge.established.await(5, TimeUnit.SECONDS))
-            assertTrue("B established", b.bridge.established.await(5, TimeUnit.SECONDS))
+            assertTrue("A established", a.bridge.established.await(15, TimeUnit.SECONDS))
+            assertTrue("B established", b.bridge.established.await(15, TimeUnit.SECONDS))
         }
 
         fun send(from: Endpoint, vararg sources: FileSource): List<String> {

@@ -50,13 +50,13 @@ class PeerLinkTest {
         val client = Socket("127.0.0.1", listener.localPort)
         val accepted = listener.accept()
         listener.close()
-        client.soTimeout = 5_000
-        accepted.soTimeout = 5_000
+        client.soTimeout = 15_000
+        accepted.soTimeout = 15_000
         return client to accepted
     }
 
     private fun await(latch: CountDownLatch, what: String) {
-        if (!latch.await(5, TimeUnit.SECONDS)) fail("timed out waiting for $what")
+        if (!latch.await(15, TimeUnit.SECONDS)) fail("timed out waiting for $what")
     }
 
     private class Established(
@@ -134,7 +134,7 @@ class PeerLinkTest {
     @Test
     fun wrongCode_failsHandshakeAndNeverBecomesReady() {
         val pair = establish(clientCode = "111111", serverCode = "222222")
-        pair.threads.forEach { it.join(5_000) }
+        pair.threads.forEach { it.join(15_000) }
         assertTrue(pair.clientListener.ready.count > 0)
         assertTrue(pair.serverListener.ready.count > 0)
         assertTrue(pair.clientListener.established.count > 0)
@@ -146,7 +146,7 @@ class PeerLinkTest {
     fun expiredCode_isRejectedBeforeHandshake() {
         val past = System.currentTimeMillis() - 1
         val pair = establish(expiresAt = past)
-        pair.threads.forEach { it.join(5_000) }
+        pair.threads.forEach { it.join(15_000) }
         assertTrue(pair.serverListener.ready.count > 0)
         assertTrue(pair.serverListener.established.count > 0)
         pair.clientLink.socketClosedForTest()
@@ -160,7 +160,7 @@ class PeerLinkTest {
         await(pair.serverListener.ready, "server ready")
 
         pair.clientLink.sendControl(ControlMessage("OFFER", mapOf("count" to "1")))
-        val deadline = System.currentTimeMillis() + 5_000
+        val deadline = System.currentTimeMillis() + 15_000
         while (System.currentTimeMillis() < deadline) {
             val seen = synchronized(pair.serverListener.controls) {
                 pair.serverListener.controls.any { it.type == "OFFER" }
@@ -183,7 +183,7 @@ class PeerLinkTest {
         await(pair.serverListener.ready, "server ready")
 
         pair.clientLink.sendData("chunk".toByteArray())
-        val deadline = System.currentTimeMillis() + 5_000
+        val deadline = System.currentTimeMillis() + 15_000
         while (System.currentTimeMillis() < deadline) {
             val seen = synchronized(pair.serverListener.dataFrames) {
                 pair.serverListener.dataFrames.isNotEmpty()

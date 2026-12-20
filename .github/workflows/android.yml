@@ -4,6 +4,13 @@ on:
   push:
   pull_request:
 
+# One run per commit: a branch push and its PR event used to run the full
+# suite twice in parallel, saturating the runner and timing out the
+# PBKDF2 handshake tests.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.sha || github.sha }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
