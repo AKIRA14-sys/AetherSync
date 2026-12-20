@@ -206,8 +206,8 @@ class ChatManagerTest {
         ChatManager.setReplyTo(image)
         assertTrue(ChatManager.sendText("look at this"))
         val msg = last("MSG")!!
-        assertEquals("\ud83d\uddec\ufe0f image", msg.field("q"))
-        assertEquals("\ud83d\uddec\ufe0f image", ChatManager.state.value.messages.last().quote)
+        assertEquals("🖼️ image", msg.field("q"))
+        assertEquals("🖼️ image", ChatManager.state.value.messages.last().quote)
     }
 
     @Test
