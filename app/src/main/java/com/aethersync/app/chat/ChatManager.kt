@@ -22,7 +22,7 @@ data class ChatMessage(
     val mine: Boolean,
     val atMillis: Long,
     val tick: ChatTick = ChatTick.SENDING,
-    /** Stage 8: in-memory sketch PNG (never written to disk). */
+    /** Stage 8: in-memory image — sketch PNG or photo JPEG (never on disk). */
     val imageBytes: ByteArray? = null,
     /** Stage 11: in-memory voice note (AMR bytes, never on disk). */
     val audioBytes: ByteArray? = null,
@@ -266,7 +266,7 @@ object ChatManager {
     }
 
     private fun quoteText(q: ChatMessage): String =
-        (if (q.imageBytes != null) "✏️ drawing" else q.text).take(120)
+        (if (q.imageBytes != null) "🖼️ image" else q.text).take(120)
 
     /** Tap-to-retry on a failed bubble. */
     fun retry(id: String) {
@@ -293,11 +293,13 @@ object ChatManager {
     }
 
     /**
-     * Stage 8: send a sketch as ordered IMG chunks (base64 twice: once by
-     * us for UTF-8 safety, once by the codec). The peer reassembles and
-     * acks with MSG_OK — ticks reuse the message plumbing.
+     * Stage 8: send a sketch or photo as ordered IMG chunks (base64
+     * twice: once by us for UTF-8 safety, once by the codec). The peer
+     * reassembles and acks with MSG_OK — ticks reuse the message
+     * plumbing. Bytes must fit [MAX_IMG_BYTES] (PhotoEncoder guarantees
+     * this for camera/gallery photos).
      */
-    fun sendImage(png: ByteArray): Boolean = sendBlob(png, "IMG") { bytes, id ->
+    fun sendImage(img: ByteArray): Boolean = sendBlob(img, "IMG") { bytes, id ->
         ChatMessage(
             id = id, text = "", mine = true, atMillis = System.currentTimeMillis(),
             imageBytes = bytes

@@ -2,6 +2,7 @@ package com.aethersync.app.ui.screens
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.AudioManager
@@ -27,6 +28,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import androidx.compose.foundation.Image
@@ -51,6 +53,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -62,6 +66,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.runtime.setValue
@@ -81,6 +86,7 @@ import com.aethersync.app.chat.ChatManager
 import com.aethersync.app.chat.ChatMessage
 import com.aethersync.app.chat.ChatTick
 import com.aethersync.app.chat.ChatUiState
+import com.aethersync.app.chat.PhotoEncoder
 import com.aethersync.app.chat.RpsGame
 import com.aethersync.app.chat.VoicePlayer
 import com.aethersync.app.chat.VoiceRecorder
@@ -99,10 +105,12 @@ import com.aethersync.app.ui.theme.AccentPurple
 import com.aethersync.app.ui.theme.DangerRed
 import com.aethersync.app.ui.theme.GlassWhite
 import com.aethersync.app.ui.theme.SuccessGreen
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /**
  * Stage 7 — "Bored Mode": disappearing text/emoji chat with swipe-up
@@ -183,6 +191,96 @@ fun ChatScreen(onBack: () -> Unit) {
     var recStartAt by remember { mutableStateOf(0L) }
     var recHint by remember { mutableStateOf<String?>(null) }
     var pendingMic by remember { mutableStateOf(false) }
+
+    // ---- Stage 8: chat photos ------------------------------------------
+    var photoSending by remember { mutableStateOf(false) }
+    var photoHint by remember { mutableStateOf<String?>(null) }
+    var pendingCameraFile by remember { mutableStateOf<File?>(null) }
+    val photoScope = rememberCoroutineScope()
+
+    fun sendPhotoBytes(bytes: ByteArray?) {
+        photoSending = false
+        if (bytes == null) {
+            photoHint = "Couldn't read that photo — try a different one."
+            return
+        }
+        if (!ChatManager.sendImage(bytes)) {
+            photoHint = "Photo not sent — check the connection and try again."
+            return
+        }
+        photoHint = null
+        hostView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+    }
+
+    fun sendPhotoUri(uri: Uri) {
+        if (photoSending) return
+        photoSending = true
+        photoHint = "Preparing photo…"
+        photoScope.launch {
+            val bytes = withContext(Dispatchers.IO) { PhotoEncoder.fromUri(context, uri) }
+            sendPhotoBytes(bytes)
+        }
+    }
+
+    fun sendPhotoFile(file: File) {
+        if (photoSending) return
+        photoSending = true
+        photoHint = "Preparing photo…"
+        photoScope.launch {
+            val bytes = withContext(Dispatchers.IO) { PhotoEncoder.fromFile(file) }
+            runCatching { file.delete() }
+            sendPhotoBytes(bytes)
+        }
+    }
+
+    val galleryLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri -> if (uri != null) sendPhotoUri(uri) }
+
+    val cameraLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.TakePicture()
+    ) { ok ->
+        val file = pendingCameraFile
+        pendingCameraFile = null
+        if (ok && file != null) {
+            sendPhotoFile(file)
+        } else if (file != null) {
+            runCatching { file.delete() }
+            photoHint = null
+        }
+    }
+
+    fun startCameraPhoto() {
+        val file = try {
+            val dir = File(context.cacheDir, "photos").apply { mkdirs() }
+            File.createTempFile("chat_photo_", ".jpg", dir)
+        } catch (e: Exception) {
+            null
+        }
+        if (file == null) {
+            photoHint = "Camera is unavailable on this device."
+            return
+        }
+        val uri = try {
+            FileProvider.getUriForFile(context, context.packageName + ".fileprovider", file)
+        } catch (e: Exception) {
+            null
+        }
+        if (uri == null) {
+            runCatching { file.delete() }
+            photoHint = "Camera is unavailable on this device."
+            return
+        }
+        pendingCameraFile = file
+        cameraLauncher.launch(uri)
+    }
+
+    LaunchedEffect(photoHint) {
+        if (photoHint != null && !photoSending) {
+            delay(4500)
+            photoHint = null
+        }
+    }
 
     fun startRecording() {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=
@@ -342,7 +440,11 @@ fun ChatScreen(onBack: () -> Unit) {
                 onMicTap = {
                     if (recActive) stopRecording(send = true) else startRecording()
                 },
-                onCancelRec = { stopRecording(send = false) }
+                onCancelRec = { stopRecording(send = false) },
+                photoHint = photoHint,
+                photoBusy = photoSending,
+                onPickPhoto = { galleryLauncher.launch("image/*") },
+                onTakePhoto = { startCameraPhoto() }
             )
         } else {
             GameView(
@@ -398,7 +500,11 @@ private fun ChatView(
     recElapsedSec: Long,
     recHint: String?,
     onMicTap: () -> Unit,
-    onCancelRec: () -> Unit
+    onCancelRec: () -> Unit,
+    photoHint: String?,
+    photoBusy: Boolean,
+    onPickPhoto: () -> Unit,
+    onTakePhoto: () -> Unit
 ) {
     val listState = rememberLazyListState()
     val totalItems = chat.messages.size + if (chat.peerTyping) 1 else 0
@@ -480,7 +586,7 @@ private fun ChatView(
                     fontSize = 11.sp
                 )
                 Text(
-                    text = if (q.imageBytes != null) "✏️ drawing" else q.text,
+                    text = if (q.imageBytes != null) "🖼️ image" else q.text,
                     color = MaterialTheme.colorScheme.onSurface,
                     fontSize = 13.sp,
                     maxLines = 1
@@ -551,6 +657,14 @@ private fun ChatView(
             )
         }
     } else {
+        photoHint?.let { msg ->
+            Text(
+                text = msg,
+                color = DangerRed,
+                fontSize = 12.sp,
+                modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp)
+            )
+        }
         // Pencil / mic / hands + swipe-up compose card share one row.
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -572,7 +686,10 @@ private fun ChatView(
                 onDraftChange = onDraftChange,
                 canSend = connected && draft.isNotBlank(),
                 connected = connected,
-                onSend = onSend
+                onSend = onSend,
+                photoBusy = photoBusy,
+                onPickPhoto = onPickPhoto,
+                onTakePhoto = onTakePhoto
             )
         }
     }
@@ -591,7 +708,10 @@ private fun ComposeCard(
     onDraftChange: (String) -> Unit,
     canSend: Boolean,
     connected: Boolean,
-    onSend: () -> Unit
+    onSend: () -> Unit,
+    photoBusy: Boolean,
+    onPickPhoto: () -> Unit,
+    onTakePhoto: () -> Unit
 ) {
     val density = LocalDensity.current
     val thresholdPx = with(density) { 110.dp.toPx() }
@@ -599,6 +719,7 @@ private fun ComposeCard(
     var dragging by remember { mutableStateOf(false) }
     var rawY by remember { mutableStateOf(0f) }
     var flying by remember { mutableStateOf(false) }
+    var photoMenuOpen by remember { mutableStateOf(false) }
 
     val animatedY by androidx.compose.animation.core.animateFloatAsState(
         targetValue = when {
@@ -678,7 +799,39 @@ private fun ComposeCard(
                 color = MaterialTheme.colorScheme.onSurface,
                 fontSize = 15.sp
             ),
-            maxLines = 4
+            maxLines = 4,
+            trailingIcon = {
+                Box {
+                    Text(
+                        text = "📷",
+                        fontSize = 18.sp,
+                        modifier = Modifier
+                            .clickable(enabled = connected && !photoBusy) {
+                                photoMenuOpen = true
+                            }
+                            .padding(4.dp)
+                    )
+                    DropdownMenu(
+                        expanded = photoMenuOpen,
+                        onDismissRequest = { photoMenuOpen = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Photo from gallery", fontSize = 14.sp) },
+                            onClick = {
+                                photoMenuOpen = false
+                                onPickPhoto()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Take photo", fontSize = 14.sp) },
+                            onClick = {
+                                photoMenuOpen = false
+                                onTakePhoto()
+                            }
+                        )
+                    }
+                }
+            }
         )
 
         Spacer(modifier = Modifier.height(10.dp))
@@ -853,7 +1006,7 @@ private fun MessageBubble(
                     if (image != null) {
                         Image(
                             bitmap = image.asImageBitmap(),
-                            contentDescription = "Sketch",
+                            contentDescription = "Image",
                             modifier = Modifier
                                 .widthIn(max = 240.dp)
                                 .heightIn(max = if (big) 380.dp else 190.dp)
@@ -863,7 +1016,7 @@ private fun MessageBubble(
                         )
                     } else {
                         Text(
-                            text = "✏️ drawing…",
+                            text = "🖼️ image…",
                             color = if (msg.mine) Color.White else MaterialTheme.colorScheme.onSurface,
                             fontSize = 14.sp
                         )
