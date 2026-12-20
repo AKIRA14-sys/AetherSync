@@ -83,8 +83,12 @@ object SessionManager : PeerLink.Listener {
     const val DIAL_TIMEOUT_MS = 6_000
     /** Extra settle time after association before the first dial attempt. */
     const val POST_ASSOC_SETTLE_MS = 1_500L
-    /** How long to wait for a DHCP address on the classic P2P path. */
-    const val P2P_DHCP_TIMEOUT_MS = 10_000L
+    /**
+     * How long to poll for a local address on the classic P2P path.
+     * Secondary only — a miss here must not abort the join when the
+     * group owner address is already known (see watchForConnection).
+     */
+    const val P2P_DHCP_TIMEOUT_MS = 15_000L
     /** Dial every candidate this many times before giving up. */
     const val DIAL_ROUNDS = 2
     /** Pause between dial rounds (lets late DHCP/ARP finish). */
@@ -463,19 +467,93 @@ object SessionManager : PeerLink.Listener {
         }
     }
 
-    /** Waits until this device holds any IPv4 address (classic P2P path). */
-    @Suppress("DEPRECATION") // connectionInfo/ipAddress are the portable way here
+    /**
+     * Waits until this device holds a usable local IPv4 (classic P2P
+     * path). Wi-Fi Direct on many OEMs (Samsung especially) never fills
+     * the legacy WifiManager.connectionInfo for the p2p interface — the
+     * address lands on p2p0/p2p-wlan0-0 instead — so the real signal is
+     * the interfaces themselves. Callers use this as a settle hint ONLY:
+     * a false result must not abort while the group owner address is
+     * already known.
+     */
+    @Suppress("DEPRECATION") // connectionInfo kept as a fast path only
     private suspend fun awaitLocalIp(timeoutMs: Long): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
+            // Fast path: legacy WifiInfo (sometimes filled).
             try {
                 if (wifiManager.connectionInfo?.ipAddress != 0) return true
             } catch (e: Exception) {
                 // keep polling until the deadline
             }
+            // Real interfaces — Wi-Fi Direct usually lands here.
+            try {
+                val ifaces = java.net.NetworkInterface.getNetworkInterfaces()
+                if (ifaces != null) {
+                    while (ifaces.hasMoreElements()) {
+                        val nif = ifaces.nextElement()
+                        if (!nif.isUp || nif.isLoopback) continue
+                        val name = (nif.name ?: "").lowercase()
+                        // p2p0, p2p-wlan0-0, wlan0, etc.
+                        if (!name.contains("p2p") && !name.contains("wlan") &&
+                            !name.contains("wifi")
+                        ) {
+                            continue
+                        }
+                        val addrs = nif.inetAddresses
+                        while (addrs.hasMoreElements()) {
+                            val a = addrs.nextElement()
+                            if (a is java.net.Inet4Address && !a.isLoopbackAddress) {
+                                val host = a.hostAddress ?: continue
+                                if (host.startsWith("192.168.") ||
+                                    host.startsWith("10.") ||
+                                    (host.startsWith("172.") && isPrivate172(host))
+                                ) {
+                                    Log.i(TAG, "awaitLocalIp: found $host on ${nif.name}")
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "awaitLocalIp interface scan: ${e.message}")
+            }
             delay(300)
         }
         return false
+    }
+
+    /** True for addresses in 172.16.0.0 – 172.31.255.255. */
+    private fun isPrivate172(host: String): Boolean {
+        val parts = host.split(".")
+        if (parts.size < 2) return false
+        val second = parts[1].toIntOrNull() ?: return false
+        return second in 16..31
+    }
+
+    /** Best-effort dump of local IPv4s for real-device debugging. */
+    private fun logLocalAddresses() {
+        try {
+            val ifaces = java.net.NetworkInterface.getNetworkInterfaces() ?: return
+            while (ifaces.hasMoreElements()) {
+                val nif = ifaces.nextElement()
+                if (!nif.isUp || nif.isLoopback) continue
+                val addrs = nif.inetAddresses
+                val ipv4 = mutableListOf<String>()
+                while (addrs.hasMoreElements()) {
+                    val a = addrs.nextElement()
+                    if (a is java.net.Inet4Address && !a.isLoopbackAddress) {
+                        a.hostAddress?.let { ipv4.add(it) }
+                    }
+                }
+                if (ipv4.isNotEmpty()) {
+                    Log.i(TAG, "local ${nif.name}: ${ipv4.joinToString()}")
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "logLocalAddresses: ${e.message}")
+        }
     }
 
     /**
@@ -725,17 +803,24 @@ object SessionManager : PeerLink.Listener {
                 }
                 stage = "dhcp"
                 setJoinStep("Invitation accepted — waiting for this phone's network address…")
-                if (!awaitLocalIp(P2P_DHCP_TIMEOUT_MS)) {
-                    setError(
-                        "The network formed but this phone never got an address. " +
-                            "Toggle Wi-Fi off and on on BOTH phones, then try again."
+                val gotIp = awaitLocalIp(P2P_DHCP_TIMEOUT_MS)
+                if (!gotIp) {
+                    // Many OEMs never report an IP for the p2p interface
+                    // (legacy connectionInfo stays 0). The group IS up and
+                    // the GO address is known — treat this as a warning and
+                    // dial anyway instead of aborting with a misleading
+                    // "never got an address" error.
+                    Log.w(
+                        TAG,
+                        "No local IP reported yet — dialing group owner anyway (go=$goAddress)"
                     )
-                    setPhase(SessionPhase.DISCOVERING, SessionRole.GUEST)
-                    startDiscoveryLoop()
-                    return@launch
+                    setJoinStep("Network up — reaching the host…")
+                } else {
+                    setJoinStep("Address ready — reaching the host…")
                 }
                 delay(POST_ASSOC_SETTLE_MS)
                 stage = "dial"
+                logLocalAddresses()
                 val socket = dialHost(boundNetwork = null, preferred = goAddress) { attempt ->
                     setJoinStep(attempt)
                 } ?: run {
