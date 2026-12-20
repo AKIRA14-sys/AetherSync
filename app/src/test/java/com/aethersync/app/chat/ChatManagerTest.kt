@@ -199,6 +199,18 @@ class ChatManagerTest {
     }
 
     @Test
+    fun `replying to an image quotes a photo label, not empty text`() {
+        attach()
+        assertTrue(ChatManager.sendImage(samplePng(600)))
+        val image = ChatManager.state.value.messages.single()
+        ChatManager.setReplyTo(image)
+        assertTrue(ChatManager.sendText("look at this"))
+        val msg = last("MSG")!!
+        assertEquals("\ud83d\uddec\ufe0f image", msg.field("q"))
+        assertEquals("\ud83d\uddec\ufe0f image", ChatManager.state.value.messages.last().quote)
+    }
+
+    @Test
     fun `inbound IMG parts assemble once and ack`() {
         attach()
         val png = samplePng(ChatManager.IMG_CHUNK + 100)
