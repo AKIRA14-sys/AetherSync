@@ -4,8 +4,10 @@ import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.RepeatMode
@@ -31,10 +33,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -48,12 +52,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.aethersync.app.model.SessionPhase
+import com.aethersync.app.model.SessionRole
 import com.aethersync.app.protocol.Pairing
 import com.aethersync.app.qr.QRManager
 import com.aethersync.app.session.SessionManager
@@ -174,6 +180,8 @@ fun ReceiveScreen(
         }
     }
 
+    var showDiagnostics by remember { mutableStateOf(false) }
+
     // ---- screen state -----------------------------------------------------
     Column(
         modifier = Modifier
@@ -190,7 +198,18 @@ fun ReceiveScreen(
                 onJoin = { code ->
                     withDiscoveryPermissions { SessionManager.beginJoin(code) }
                 },
-                onScan = ::launchScanner
+                onScan = ::launchScanner,
+                requiredPerms = discoveryPermissions,
+                onFixWifi = {
+                    runCatching { context.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) }
+                },
+                onFixLocation = {
+                    runCatching {
+                        context.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
+                    }
+                },
+                onRequestPerms = { withDiscoveryPermissions {} },
+                onDiagnostics = { showDiagnostics = true }
             )
 
             SessionPhase.HOSTING -> HostPanel(
@@ -233,6 +252,10 @@ fun ReceiveScreen(
             }
         }
 
+        if (showDiagnostics) {
+            DiagnosticsDialog(onClose = { showDiagnostics = false })
+        }
+
         Spacer(modifier = Modifier.height(24.dp))
     }
 }
@@ -243,10 +266,36 @@ fun ReceiveScreen(
 private fun IdleChoice(
     onHost: () -> Unit,
     onJoin: (String) -> Unit,
-    onScan: () -> Unit
+    onScan: () -> Unit,
+    requiredPerms: Array<String>,
+    onFixWifi: () -> Unit,
+    onFixLocation: () -> Unit,
+    onRequestPerms: () -> Unit,
+    onDiagnostics: () -> Unit
 ) {
     var codeDraft by remember { mutableStateOf("") }
     val codeValid = Pairing.isWellFormed(codeDraft)
+
+    // Pre-flight status, refreshed every 2s so flipping a system toggle
+    // updates the checklist without leaving the screen.
+    val preflight by produceState(
+        initialValue = PreflightStatus(
+            wifi = SessionManager.isWifiOn(),
+            location = SessionManager.isLocationOn(),
+            perms = requiredPerms.all { SessionManager.isPermissionGranted(it) },
+            camera = SessionManager.isPermissionGranted(Manifest.permission.CAMERA)
+        )
+    ) {
+        while (true) {
+            value = PreflightStatus(
+                wifi = SessionManager.isWifiOn(),
+                location = SessionManager.isLocationOn(),
+                perms = requiredPerms.all { SessionManager.isPermissionGranted(it) },
+                camera = SessionManager.isPermissionGranted(Manifest.permission.CAMERA)
+            )
+            delay(2000)
+        }
+    }
 
     GlassPanel(modifier = Modifier.fillMaxWidth()) {
         Column {
@@ -320,6 +369,105 @@ private fun IdleChoice(
                     color = AccentCyan
                 )
             }
+        }
+    }
+
+    Spacer(modifier = Modifier.height(16.dp))
+    PreflightChecklist(
+        wifiOn = preflight.wifi,
+        locationOn = preflight.location,
+        permsGranted = preflight.perms,
+        cameraOk = preflight.camera,
+        onFixWifi = onFixWifi,
+        onFixLocation = onFixLocation,
+        onRequestPerms = onRequestPerms,
+        onScan = onScan
+    )
+
+    Spacer(modifier = Modifier.height(10.dp))
+    Text(
+        text = "DIAGNOSTICS",
+        fontSize = 12.sp,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        textAlign = TextAlign.Center,
+        letterSpacing = 3.sp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onDiagnostics() }
+            .padding(vertical = 10.dp)
+    )
+}
+
+/** Snapshot of the four things that must be true before connecting works. */
+private data class PreflightStatus(
+    val wifi: Boolean,
+    val location: Boolean,
+    val perms: Boolean,
+    val camera: Boolean
+)
+
+@Composable
+private fun PreflightChecklist(
+    wifiOn: Boolean,
+    locationOn: Boolean,
+    permsGranted: Boolean,
+    cameraOk: Boolean,
+    onFixWifi: () -> Unit,
+    onFixLocation: () -> Unit,
+    onRequestPerms: () -> Unit,
+    onScan: () -> Unit
+) {
+    GlassPanel(modifier = Modifier.fillMaxWidth()) {
+        Column {
+            PanelLabel("BEFORE YOU START", AccentCyan)
+            Spacer(modifier = Modifier.height(8.dp))
+            ChecklistRow("Wi-Fi", wifiOn, "TURN ON", onFixWifi)
+            ChecklistRow("Location services", locationOn, "TURN ON", onFixLocation)
+            ChecklistRow("Nearby-devices permission", permsGranted, "GRANT", onRequestPerms)
+            ChecklistRow("Camera (to scan QR)", cameraOk, "SCAN QR", onScan)
+        }
+    }
+}
+
+@Composable
+private fun ChecklistRow(label: String, ok: Boolean, action: String, onAction: () -> Unit) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+    ) {
+        Text(
+            text = if (ok) "\u2713" else "\u2717",
+            color = if (ok) androidx.compose.ui.graphics.Color(0xFF34D399) else DangerRed,
+            fontWeight = FontWeight.Black,
+            fontSize = 16.sp
+        )
+        Spacer(modifier = Modifier.width(10.dp))
+        Text(
+            text = label,
+            color = MaterialTheme.colorScheme.onSurface,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.weight(1f)
+        )
+        if (ok) {
+            Text(
+                text = "OK",
+                color = androidx.compose.ui.graphics.Color(0xFF34D399),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold
+            )
+        } else {
+            Text(
+                text = action,
+                color = DangerRed,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Black,
+                letterSpacing = 1.sp,
+                modifier = Modifier
+                    .background(DangerRed.copy(alpha = 0.14f), RoundedCornerShape(8.dp))
+                    .clickable { onAction() }
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+            )
         }
     }
 }
@@ -405,8 +553,9 @@ private fun HostPanel(
                 )
 
                 credsFailed -> Caption(
-                    text = "⚠ Auto-join unavailable on this device — the other " +
-                        "phone must use the 6-digit code instead.",
+                    text = "⚠ AUTO-JOIN UNAVAILABLE — Other phone: enter the 6-digit " +
+                        "code above. THIS phone: accept the Wi-Fi Direct invitation " +
+                        "(popup or notification) when it appears.",
                     modifier = Modifier.fillMaxWidth(),
                     color = DangerRed
                 )
@@ -417,7 +566,15 @@ private fun HostPanel(
                 )
             }
 
-            Spacer(modifier = Modifier.height(14.dp))
+            Spacer(modifier = Modifier.height(10.dp))
+            Caption(
+                text = "If a \'Wi-Fi Direct invitation\' popup or notification appears " +
+                    "on THIS phone, accept it — that's the other phone joining.",
+                modifier = Modifier.fillMaxWidth(),
+                color = AccentPurple
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
             Caption(
                 text = "The other device scans this code (or types the number). " +
                     "Both devices must accept the connection.",
@@ -562,7 +719,10 @@ private fun ConnectingPanel() {
             Spacer(modifier = Modifier.height(6.dp))
             Caption(
                 text = sessionState.joinStep
-                    ?: "Joining the host's temporary network automatically…",
+                    ?: when (sessionState.role) {
+                        SessionRole.HOST -> "Handshake with the joining phone (about 1 second)…"
+                        else -> "Joining the host's temporary network automatically…"
+                    },
                 modifier = Modifier.fillMaxWidth()
             )
         }
@@ -599,6 +759,44 @@ private fun ConnectedPanel() {
             )
         }
     }
+}
+
+// ------------------------------------------------------------- diagnostics
+
+@Composable
+private fun DiagnosticsDialog(onClose: () -> Unit) {
+    var dump by remember { mutableStateOf(SessionManager.diagnostics()) }
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = {
+            Text(
+                text = "CONNECTION DIAGNOSTICS",
+                fontWeight = FontWeight.Black,
+                fontSize = 15.sp
+            )
+        },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text(
+                    text = dump,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        confirmButton = {
+            Row {
+                TextButton(onClick = { dump = SessionManager.diagnostics() }) {
+                    Text("REFRESH", color = AccentCyan, fontWeight = FontWeight.Bold)
+                }
+                TextButton(onClick = onClose) {
+                    Text("CLOSE", color = AccentPurple, fontWeight = FontWeight.Bold)
+                }
+            }
+        },
+        containerColor = MaterialTheme.colorScheme.surface
+    )
 }
 
 // ----------------------------------------------------------------- shared bits

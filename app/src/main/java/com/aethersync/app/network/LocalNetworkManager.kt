@@ -153,25 +153,35 @@ class LocalNetworkManager(context: Context) {
     /** True when a discovery attempt can plausibly succeed right now. */
     fun canDiscover(): Boolean = _p2pEnabled.value && isLocationEnabled()
 
+    /**
+     * Starts peer discovery. [onResult] now carries a human-readable
+     * failure reason (null on success) so the UI can tell the user
+     * exactly what to fix instead of showing a generic error.
+     */
     @SuppressLint("MissingPermission") // enforced: UI requests NEARBY_WIFI_DEVICES/ACCESS_FINE_LOCATION first
-    fun discoverPeers(onResult: (Boolean) -> Unit) {
-        if (!canDiscover()) {
-            Log.w(
-                TAG,
-                "discoverPeers blocked: wifiP2p=${_p2pEnabled.value} location=${isLocationEnabled()}"
+    fun discoverPeers(onResult: (Boolean, String?) -> Unit) {
+        if (!_p2pEnabled.value) {
+            Log.w(TAG, "discoverPeers blocked: wifi p2p disabled")
+            onResult(false, "Wi-Fi is off — turn on Wi-Fi to find devices.")
+            return
+        }
+        if (!isLocationEnabled()) {
+            Log.w(TAG, "discoverPeers blocked: location services off")
+            onResult(
+                false,
+                "Location services are off — turn them on in Settings, then tap REFRESH."
             )
-            onResult(false)
             return
         }
         manager.discoverPeers(channel, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
                 refreshPeers()
-                onResult(true)
+                onResult(true, null)
             }
 
             override fun onFailure(reason: Int) {
                 Log.w(TAG, "discoverPeers failed reason=$reason")
-                onResult(false)
+                onResult(false, p2pReasonText("Finding devices", reason))
             }
         })
     }
@@ -209,42 +219,52 @@ class LocalNetworkManager(context: Context) {
     // ------------------------------------------------------- group / connect
 
     @SuppressLint("MissingPermission") // enforced: UI requests NEARBY_WIFI_DEVICES/ACCESS_FINE_LOCATION first
-    fun connectToPeer(device: WifiP2pDevice, onResult: (Boolean) -> Unit) {
+    fun connectToPeer(device: WifiP2pDevice, onResult: (Boolean, String?) -> Unit) {
         if (!isLocationEnabled()) {
             Log.w(TAG, "connectToPeer blocked: location services off")
-            onResult(false)
+            onResult(false, "Location services are off — turn them on in Settings and retry.")
+            return
+        }
+        if (!_p2pEnabled.value) {
+            Log.w(TAG, "connectToPeer blocked: wifi p2p disabled")
+            onResult(false, "Wi-Fi is off — turn on Wi-Fi and retry.")
             return
         }
         val config = WifiP2pConfig().apply { deviceAddress = device.deviceAddress }
         manager.connect(channel, config, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
-                onResult(true)
+                onResult(true, null)
             }
 
             override fun onFailure(reason: Int) {
                 Log.w(TAG, "connect failed reason=$reason")
-                onResult(false)
+                onResult(false, p2pReasonText("Connect", reason))
             }
         })
     }
 
     /** Host role: creates the group (this device becomes the group owner). */
     @SuppressLint("MissingPermission") // enforced: UI requests NEARBY_WIFI_DEVICES/ACCESS_FINE_LOCATION first
-    fun createGroup(onResult: (Boolean) -> Unit) {
+    fun createGroup(onResult: (Boolean, String?) -> Unit) {
         if (!isLocationEnabled()) {
             Log.w(TAG, "createGroup blocked: location services off")
-            onResult(false)
+            onResult(false, "Location services are off — turn them on in Settings and retry.")
+            return
+        }
+        if (!_p2pEnabled.value) {
+            Log.w(TAG, "createGroup blocked: wifi p2p disabled")
+            onResult(false, "Wi-Fi is off — turn on Wi-Fi to host a session.")
             return
         }
         manager.createGroup(channel, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
                 refreshConnection()
-                onResult(true)
+                onResult(true, null)
             }
 
             override fun onFailure(reason: Int) {
                 Log.w(TAG, "createGroup failed reason=$reason")
-                onResult(false)
+                onResult(false, p2pReasonText("Starting the host network", reason))
             }
         })
     }
@@ -364,5 +384,21 @@ class LocalNetworkManager(context: Context) {
 
     companion object {
         private const val TAG = "SwipeDrop_Network"
+
+        /**
+         * Maps WifiP2pManager failure codes to actionable text. [WifiP2pManager.BUSY]
+         * and [WifiP2pManager.ERROR] are the documented public codes; anything
+         * else is surfaced verbatim so no failure stays invisible.
+         */
+        fun p2pReasonText(action: String, reason: Int): String = when (reason) {
+            WifiP2pManager.BUSY ->
+                "$action failed: Wi-Fi Direct is busy — wait a few seconds and try again."
+
+            WifiP2pManager.ERROR ->
+                "$action failed: Wi-Fi Direct error — toggle Wi-Fi off and on, then retry."
+
+            else ->
+                "$action failed (Wi-Fi Direct error $reason) — toggle Wi-Fi off and on, then retry."
+        }
     }
 }

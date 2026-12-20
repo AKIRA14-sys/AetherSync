@@ -1,7 +1,9 @@
 package com.aethersync.app.session
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -15,6 +17,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.util.Log
 import com.aethersync.app.chat.ChatManager
 import com.aethersync.app.model.PeerInfo
 import com.aethersync.app.model.SessionPhase
@@ -78,6 +81,16 @@ object SessionManager : PeerLink.Listener {
     const val POST_SPECIFIER_WAIT_MS = 6_000L
     /** Per-candidate TCP connect timeout while reaching the host. */
     const val DIAL_TIMEOUT_MS = 6_000
+    /** Extra settle time after association before the first dial attempt. */
+    const val POST_ASSOC_SETTLE_MS = 1_500L
+    /** How long to wait for a DHCP address on the classic P2P path. */
+    const val P2P_DHCP_TIMEOUT_MS = 10_000L
+    /** Dial every candidate this many times before giving up. */
+    const val DIAL_ROUNDS = 2
+    /** Pause between dial rounds (lets late DHCP/ARP finish). */
+    const val DIAL_RETRY_PAUSE_MS = 2_000L
+
+    private const val TAG = "SwipeDrop_Session"
 
     private lateinit var appContext: Context
 
@@ -98,6 +111,10 @@ object SessionManager : PeerLink.Listener {
     private var connectWatchJob: Job? = null
     private var expiryJob: Job? = null
     @Volatile private var coordinator: TransferCoordinator? = null
+    /** True while the local user is the one ending/declining (no error toast). */
+    @Volatile private var userInitiatedEnd = false
+    /** One-shot guard so a location/wi-fi warning doesn't spam the snackbar. */
+    @Volatile private var discoverWarned = false
     /** Network we joined silently (guest, QR path) — removed on teardown. */
     @Volatile private var joinedSsid: String? = null
     @Volatile private var joinedNetworkId: Int? = null
@@ -192,7 +209,7 @@ object SessionManager : PeerLink.Listener {
             onConnection = { socket -> handleIncomingSocket(socket) },
             onError = { e -> setError("Pairing server error: ${e.message}") }
         )
-        network.createGroup { ok -> createGroupHandlingStale(ok, retriesLeft = 1) }
+        network.createGroup { ok, why -> createGroupHandlingStale(ok, why, retriesLeft = 1) }
         startDiscoveryLoop()
     }
 
@@ -200,18 +217,21 @@ object SessionManager : PeerLink.Listener {
      * A leftover group from an earlier session can make createGroup fail
      * with BUSY — remove it once and retry before giving up.
      */
-    private fun createGroupHandlingStale(ok: Boolean, retriesLeft: Int) {
+    private fun createGroupHandlingStale(ok: Boolean, why: String?, retriesLeft: Int) {
         if (ok) {
             publishGroupCredentials()
             return
         }
         if (retriesLeft > 0) {
             network.removeGroup {
-                network.createGroup { ok2 -> createGroupHandlingStale(ok2, retriesLeft - 1) }
+                network.createGroup { ok2, why2 ->
+                    createGroupHandlingStale(ok2, why2, retriesLeft - 1)
+                }
             }
             return
         }
-        setError("Could not start a Wi-Fi Direct group. Toggle Wi-Fi and try again.")
+        Log.w(TAG, "createGroup failed permanently: $why")
+        setError(why ?: "Could not start a Wi-Fi Direct group. Toggle Wi-Fi and try again.")
         teardownToIdle()
     }
 
@@ -280,6 +300,7 @@ object SessionManager : PeerLink.Listener {
         if (!ensureWifiOn()) return
         joinToken = code
         currentCode = null
+        discoverWarned = false
         _state.update {
             it.copy(
                 pairingCode = null,
@@ -332,23 +353,30 @@ object SessionManager : PeerLink.Listener {
 
         if (!associated) {
             failJoin(
-                "Couldn't join the host's temporary network. " +
-                    "Check Wi-Fi is on, approve the network prompt, and make sure " +
-                    "the host is still hosting — then retry."
+                "Couldn't auto-join the host's temporary network " +
+                    "(Wi-Fi on: ${isWifiOn()}, location on: ${isLocationOn()}). " +
+                    "Pick the host in the list below to connect by invitation, " +
+                    "or scan the QR again."
             )
             return
         }
 
-        // Step 4: reach the host over the joined network.
-        setJoinStep("Network joined — reaching the host…")
-        val socket = dialHost(boundNetwork) ?: run {
+        // Step 4: let DHCP/ARP settle, then reach the host over the joined
+        // network. Dialing the instant we associate is a classic cause of
+        // "connection timed out" on real hardware.
+        setJoinStep("Network joined — letting it settle, then reaching the host…")
+        delay(POST_ASSOC_SETTLE_MS)
+        val socket = dialHost(boundNetwork, preferred = null) { attempt ->
+            setJoinStep(attempt)
+        } ?: run {
             failJoin(
                 "Joined the network but couldn't reach the host. " +
-                    "Make sure it is still hosting, then retry."
+                    "Pick the host in the list below to retry by invitation, " +
+                    "or make sure it is still hosting and scan again."
             )
             return
         }
-        setJoinStep("Pairing securely…")
+        setJoinStep("Securing the channel (about 1 second)…")
         startLinkAsGuest(socket)
     }
 
@@ -357,44 +385,97 @@ object SessionManager : PeerLink.Listener {
     }
 
     /**
-     * Tries every plausible address of the host on the joined network and
-     * returns the first socket that accepts a TCP connection.
+     * Tries every plausible address of the host and returns the first
+     * socket that accepts a TCP connection. Runs [DIAL_ROUNDS] passes with
+     * a pause between them — the first pass often races late DHCP/ARP on
+     * real hardware. [onAttempt] reports each try for the UI.
      */
-    private fun dialHost(boundNetwork: Network?): Socket? {
+    private suspend fun dialHost(
+        boundNetwork: Network?,
+        preferred: java.net.InetAddress?,
+        onAttempt: (String) -> Unit
+    ): Socket? {
         val candidates = LinkedHashMap<String, java.net.InetAddress>()
-        gatewayAddress(boundNetwork)?.let { candidates[it.hostAddress ?: ""] = it }
-        runCatching { java.net.InetAddress.getByName(GO_FALLBACK_ADDRESS) }
-            .getOrNull()?.let { candidates[it.hostAddress ?: ""] = it }
-        if (boundNetwork == null) {
-            gatewayAddress(null)?.let { candidates[it.hostAddress ?: ""] = it }
+        fun add(address: java.net.InetAddress?) {
+            if (address != null) candidates[address.hostAddress ?: return] = address
         }
-        for (address in candidates.values) {
-            try {
-                if (boundNetwork != null) {
-                    val s = boundNetwork.socketFactory.createSocket()
-                    try {
-                        s.connect(
-                            java.net.InetSocketAddress(address, Protocol.DEFAULT_PORT),
-                            DIAL_TIMEOUT_MS
-                        )
-                        s.tcpNoDelay = true
-                        s.soTimeout = DIAL_TIMEOUT_MS
-                        return s
-                    } catch (e: Exception) {
+        add(preferred)
+        add(gatewayAddress(boundNetwork))
+        if (boundNetwork == null) {
+            // Unbound (classic path): any known gateway may be the host,
+            // plus the fixed group-owner address.
+            allGateways().forEach { add(it) }
+        }
+        add(runCatching { java.net.InetAddress.getByName(GO_FALLBACK_ADDRESS) }.getOrNull())
+        if (candidates.isEmpty()) return null
+
+        repeat(DIAL_ROUNDS) { round ->
+            for (address in candidates.values) {
+                onAttempt(
+                    "Reaching the host at ${address.hostAddress}… " +
+                        "(try ${round + 1}/$DIAL_ROUNDS)"
+                )
+                val socket = try {
+                    if (boundNetwork != null) {
+                        val s = boundNetwork.socketFactory.createSocket()
                         try {
-                            s.close()
-                        } catch (ignored: Exception) {
-                            // ignore
+                            s.connect(
+                                java.net.InetSocketAddress(address, Protocol.DEFAULT_PORT),
+                                DIAL_TIMEOUT_MS
+                            )
+                            s.tcpNoDelay = true
+                            s.soTimeout = DIAL_TIMEOUT_MS
+                            s
+                        } catch (e: Exception) {
+                            try {
+                                s.close()
+                            } catch (ignored: Exception) {
+                                // ignore
+                            }
+                            throw e
                         }
-                        throw e
+                    } else {
+                        network.connectSocket(address, Protocol.DEFAULT_PORT, DIAL_TIMEOUT_MS)
                     }
+                } catch (e: Exception) {
+                    Log.w(TAG, "dial ${address.hostAddress} failed: ${e.message}")
+                    null
                 }
-                return network.connectSocket(address, Protocol.DEFAULT_PORT, DIAL_TIMEOUT_MS)
-            } catch (e: Exception) {
-                // try the next candidate
+                if (socket != null) return socket
             }
+            if (round < DIAL_ROUNDS - 1) delay(DIAL_RETRY_PAUSE_MS)
         }
         return null
+    }
+
+    /** Default-route gateways of every network currently known. */
+    private fun allGateways(): List<java.net.InetAddress> {
+        return try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            cm.allNetworks.mapNotNull { n ->
+                cm.getLinkProperties(n)
+                    ?.routes
+                    ?.firstOrNull { it.isDefaultRoute }
+                    ?.gateway
+            }.distinct()
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+
+    /** Waits until this device holds any IPv4 address (classic P2P path). */
+    @Suppress("DEPRECATION") // connectionInfo/ipAddress are the portable way here
+    private suspend fun awaitLocalIp(timeoutMs: Long): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            try {
+                if (wifiManager.connectionInfo?.ipAddress != 0) return true
+            } catch (e: Exception) {
+                // keep polling until the deadline
+            }
+            delay(300)
+        }
+        return false
     }
 
     /**
@@ -453,9 +534,19 @@ object SessionManager : PeerLink.Listener {
         }
     }
 
-    /** Guest gave up before the link existed — full clean slate + message. */
+    /**
+     * Silent join failed. Instead of dumping the user at an empty idle
+     * screen, drop into the classic discovery list WITH the code still
+     * held — the manual/invitation path is one tap away — clean up any
+     * half-joined network, and explain what to do next.
+     */
     private fun failJoin(message: String) {
-        teardownToIdle()
+        Log.w(TAG, "join failed: $message")
+        leaveJoinedWifiNetwork()
+        // joinToken is kept on purpose: the code is still valid for a retry.
+        setPhase(SessionPhase.DISCOVERING, SessionRole.GUEST)
+        discoverWarned = false
+        startDiscoveryLoop()
         setError(message)
     }
 
@@ -572,9 +663,10 @@ object SessionManager : PeerLink.Listener {
 
     fun refreshDiscovery() {
         if (_state.value.phase !in listOf(SessionPhase.DISCOVERING, SessionPhase.HOSTING)) return
-        network.discoverPeers { ok ->
+        discoverWarned = false
+        network.discoverPeers { ok, why ->
             if (!ok && _state.value.phase == SessionPhase.DISCOVERING) {
-                setError("Discovery failed — check that Wi-Fi and location are enabled.")
+                setError(why ?: "Discovery failed — check that Wi-Fi and location are enabled.")
             }
         }
     }
@@ -594,15 +686,18 @@ object SessionManager : PeerLink.Listener {
             return
         }
         setPhase(SessionPhase.CONNECTING)
+        discoverWarned = false
+        setJoinStep("Invitation sent to ${peer.name} — accept the popup on the other phone…")
         // NOTE: do NOT stop discovery here. Stopping peer discovery right
         // before connect() races the provision-discovery exchange on some
         // devices and the invitation never reaches the host — which showed
         // up as a silent "Connection timed out" on the joining phone. The
         // discovery loop keeps running for guests in CONNECTING (see
         // startDiscoveryLoop) and stops itself once the session is up.
-        network.connectToPeer(device) { ok ->
+        network.connectToPeer(device) { ok, why ->
             if (!ok) {
-                setError("Could not connect to ${peer.name}. Refresh and try again.")
+                Log.w(TAG, "connectToPeer failed: $why")
+                setError(why ?: "Could not connect to ${peer.name}. Refresh and try again.")
                 setPhase(SessionPhase.DISCOVERING, SessionRole.GUEST)
                 startDiscoveryLoop()
             }
@@ -613,7 +708,11 @@ object SessionManager : PeerLink.Listener {
     private fun watchForConnection() {
         connectWatchJob?.cancel()
         connectWatchJob = scope.launch {
+            // Stage tells the timeout handler WHERE it stopped, so the user
+            // gets a precise reason instead of a generic "timed out".
+            var stage = "invitation"
             try {
+                setJoinStep("Waiting for the other phone to accept the invitation…")
                 val info = withTimeout(CONNECT_TIMEOUT_MS) {
                     network.connection.first { it.isConnected }
                 }
@@ -624,17 +723,56 @@ object SessionManager : PeerLink.Listener {
                     startDiscoveryLoop()
                     return@launch
                 }
-                val socket = network.connectSocket(goAddress, Protocol.DEFAULT_PORT)
+                stage = "dhcp"
+                setJoinStep("Invitation accepted — waiting for this phone's network address…")
+                if (!awaitLocalIp(P2P_DHCP_TIMEOUT_MS)) {
+                    setError(
+                        "The network formed but this phone never got an address. " +
+                            "Toggle Wi-Fi off and on on BOTH phones, then try again."
+                    )
+                    setPhase(SessionPhase.DISCOVERING, SessionRole.GUEST)
+                    startDiscoveryLoop()
+                    return@launch
+                }
+                delay(POST_ASSOC_SETTLE_MS)
+                stage = "dial"
+                val socket = dialHost(boundNetwork = null, preferred = goAddress) { attempt ->
+                    setJoinStep(attempt)
+                } ?: run {
+                    Log.w(TAG, "classic-path dial failed for $goAddress")
+                    setError(
+                        "Joined the network but couldn't reach the host at " +
+                            "${goAddress.hostAddress}. Make sure it is still hosting, " +
+                            "then retry — or scan the QR for the automatic path."
+                    )
+                    setPhase(SessionPhase.DISCOVERING, SessionRole.GUEST)
+                    startDiscoveryLoop()
+                    return@launch
+                }
+                setJoinStep("Securing the channel (about 1 second)…")
                 startLinkAsGuest(socket)
             } catch (e: Exception) {
+                Log.w(TAG, "watchForConnection failed at stage=$stage: ${e.message}")
                 if (_state.value.phase == SessionPhase.CONNECTING) {
-                    val p2pState = if (network.p2pEnabled.value) "on" else "OFF"
-                    setError(
-                        "Connection timed out (Wi-Fi Direct: $p2pState). The system " +
-                            "invitation is not reaching the other phone — go back and " +
-                            "SCAN the host's QR instead. Scanning joins the network " +
-                            "automatically, with no invitation needed."
-                    )
+                    val message = when (stage) {
+                        "invitation" -> when {
+                            !network.p2pEnabled.value ->
+                                "Wi-Fi is off — turn it on, then retry."
+
+                            !network.isLocationEnabled() ->
+                                "Location services are off — turn them on in Settings, then retry."
+
+                            else ->
+                                "Connection timed out — the invitation was not accepted on " +
+                                    "the other phone. Accept the popup/notification there, or " +
+                                    "SCAN the host's QR to join automatically."
+                        }
+
+                        else ->
+                            "Couldn't reach the host over the network (stage: $stage). " +
+                                "Make sure it is still hosting, then retry."
+                    }
+                    setError(message)
                     setPhase(SessionPhase.DISCOVERING, SessionRole.GUEST)
                     startDiscoveryLoop()
                 }
@@ -675,11 +813,30 @@ object SessionManager : PeerLink.Listener {
                 startLink(socket, HandshakeRole.CLIENT)
             } catch (e: Exception) {
                 // startLink already released its own slot (compareAndSet).
-                // Tear down fully so a silently-joined network is left too.
-                teardownToIdle()
-                setError(
-                    "Pairing failed — check the code and that it has not expired, then try again."
-                )
+                Log.w(TAG, "guest handshake failed: ${e.message}")
+                val detail = e.message ?: ""
+                val message = when {
+                    detail.contains("expired") ->
+                        "The pairing code expired — ask the host to tap NEW CODE, " +
+                            "then try again."
+
+                    detail.contains("mismatch") || detail.contains("rejected") ||
+                        detail.contains("authentication") ->
+                        "Pairing failed — the code doesn't match. Check the 6 digits " +
+                            "and try again."
+
+                    detail.contains("already active") ->
+                        "A session is already active on this phone."
+
+                    detail.contains("timed out") || e is java.io.InterruptedIOException ->
+                        "Pairing timed out — the other phone stopped responding. " +
+                            "Try again, or scan the QR instead."
+
+                    else ->
+                        "Pairing failed — check the code and that it has not expired, " +
+                            "then try again."
+                }
+                failJoin(message)
             }
         }
     }
@@ -701,6 +858,7 @@ object SessionManager : PeerLink.Listener {
             listener = this,
             expiresAtMillis = if (role == HandshakeRole.SERVER) codeExpiresAt else Long.MAX_VALUE
         )
+        userInitiatedEnd = false
         // CAS so a second simultaneous guest can never clobber a live link.
         if (!activeLink.compareAndSet(null, link)) {
             try {
@@ -711,6 +869,15 @@ object SessionManager : PeerLink.Listener {
             throw IllegalStateException("a session is already active")
         }
         setPhase(SessionPhase.CONNECTING, _state.value.role)
+        // PBKDF2 (600k iterations) makes the handshake take ~1s — say so,
+        // otherwise both screens look frozen.
+        setJoinStep(
+            if (role == HandshakeRole.SERVER) {
+                "Peer found — securing the channel (about 1 second)…"
+            } else {
+                "Securing the channel (about 1 second)…"
+            }
+        )
         try {
             link.start() // blocking handshake on this IO coroutine
         } catch (e: Exception) {
@@ -792,12 +959,38 @@ object SessionManager : PeerLink.Listener {
     }
 
     override fun onSessionEnded(reason: String) {
+        Log.w(TAG, "session ended: $reason (userInitiated=$userInitiatedEnd)")
         expiryJob?.cancel()
         coordinator?.close()
         coordinator = null
         ChatManager.detach()
         activeLink.set(null)
         teardownToIdle()
+        // Surface WHY the session died — a silent reset to idle made
+        // declines and approval timeouts look like a random failure.
+        if (!userInitiatedEnd) {
+            val message = when {
+                reason.contains("declin") ->
+                    "The other phone declined the connection."
+
+                reason.contains("timeout") ->
+                    "Pairing timed out — the other phone didn't respond in time."
+
+                reason.contains("ended by user") ->
+                    "The other phone ended the session."
+
+                reason.contains("expired") ->
+                    "The session expired."
+
+                reason == "connection lost" || reason.contains("write failed") ||
+                    reason.contains("protocol error") ->
+                    "Connection lost: $reason"
+
+                else -> null
+            }
+            message?.let { setError(it) }
+        }
+        userInitiatedEnd = false
     }
 
     override fun onControl(message: ControlMessage) {
@@ -816,6 +1009,7 @@ object SessionManager : PeerLink.Listener {
     }
 
     fun declinePairing() {
+        userInitiatedEnd = true
         scope.launch { activeLink.get()?.decline("user declined") }
     }
 
@@ -823,8 +1017,10 @@ object SessionManager : PeerLink.Listener {
 
     /** Manual session end / disconnect. */
     fun endSession() {
+        userInitiatedEnd = true
         scope.launch {
             val link = activeLink.get() ?: run {
+                userInitiatedEnd = false
                 teardownToIdle()
                 return@launch
             }
@@ -864,7 +1060,17 @@ object SessionManager : PeerLink.Listener {
                 ) {
                     break
                 }
-                network.discoverPeers { }
+                network.discoverPeers { ok, why ->
+                    // Surface "location off / Wi-Fi off" once per join attempt
+                    // instead of silently spinning on an empty radar.
+                    if (!ok && why != null && !discoverWarned &&
+                        _state.value.phase == SessionPhase.DISCOVERING
+                    ) {
+                        discoverWarned = true
+                        setError(why)
+                    }
+                    if (ok) discoverWarned = false
+                }
                 delay(DISCOVERY_INTERVAL_MS)
             }
         }
@@ -891,6 +1097,86 @@ object SessionManager : PeerLink.Listener {
         joinToken = null
         activeLink.set(null)
         _state.update { SessionUiState(deviceName = it.deviceName) }
+    }
+
+    // ----------------------------------------------------- preflight / debug
+
+    /** True when the Wi-Fi radio is on (both roles need it). */
+    @Suppress("DEPRECATION") // isWifiEnabled still reports the real state
+    fun isWifiOn(): Boolean = try {
+        wifiManager.isWifiEnabled
+    } catch (e: Exception) {
+        false
+    }
+
+    /** True when system-wide location services are on (discovery needs them). */
+    fun isLocationOn(): Boolean =
+        if (::network.isInitialized) network.isLocationEnabled() else false
+
+    /** True when the Wi-Fi Direct stack reports enabled. */
+    fun isP2pOn(): Boolean =
+        if (::network.isInitialized) network.p2pEnabled.value else false
+
+    fun isPermissionGranted(name: String): Boolean = try {
+        context.checkSelfPermission(name) == PackageManager.PERMISSION_GRANTED
+    } catch (e: Exception) {
+        false
+    }
+
+    /**
+     * One-screen dump of everything relevant to a real-device connection
+     * problem: toggles, permissions, peers, group/link state and the last
+     * user-visible error. Shown by the Connect screen's DIAGNOSTICS button.
+     */
+    fun diagnostics(): String {
+        val sb = StringBuilder()
+        fun line(key: String, value: Any?) {
+            sb.append(key).append(": ").append(value).append('\n')
+        }
+        return try {
+            val s = _state.value
+            line("phase", s.phase)
+            line("role", s.role)
+            line("joinStep", s.joinStep ?: "-")
+            line("lastError", s.error ?: "-")
+            line("wifiOn", isWifiOn())
+            line("wifiDirect(p2p)", isP2pOn())
+            line("locationServices", isLocationOn())
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                line("perm.nearbyWifi", isPermissionGranted(Manifest.permission.NEARBY_WIFI_DEVICES))
+            }
+            line("perm.fineLocation", isPermissionGranted(Manifest.permission.ACCESS_FINE_LOCATION))
+            line("perm.camera", isPermissionGranted(Manifest.permission.CAMERA))
+            line(
+                "peers",
+                s.peers.joinToString(", ") { "${it.name} (${it.status})" }
+                    .ifEmpty { "none" }
+            )
+            if (::network.isInitialized) {
+                val conn = network.connection.value
+                line("p2p.connected", conn.isConnected)
+                line("p2p.isGroupOwner", conn.isGroupOwner)
+                line("p2p.groupOwnerAddr", conn.groupOwnerAddress?.hostAddress ?: "-")
+            }
+            line("group.ssid", s.groupSsid ?: "-")
+            line("group.credsFailed", s.groupCredsFailed)
+            line("pairingCode", currentCode ?: "-")
+            line("joinTokenHeld", joinToken != null)
+            val link = activeLink.get()
+            line(
+                "link",
+                link?.let {
+                    "active established=${it.established} closed=${it.closed} peer=${it.peerName ?: "-"}"
+                } ?: "none"
+            )
+            line("discoveryLoop", discoveryJob?.isActive == true)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                line("wifiSuggestions", try { wifiManager.networkSuggestions.size } catch (e: Exception) { -1 })
+            }
+            sb.toString().trimEnd()
+        } catch (e: Exception) {
+            "diagnostics failed: $e"
+        }
     }
 
     // --------------------------------------------------------------- transfers
