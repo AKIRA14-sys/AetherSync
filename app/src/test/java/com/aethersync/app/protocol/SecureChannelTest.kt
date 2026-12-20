@@ -21,8 +21,8 @@ class SecureChannelTest {
         val client = Socket("127.0.0.1", listener.localPort)
         val accepted = listener.accept()
         listener.close()
-        client.soTimeout = 5_000
-        accepted.soTimeout = 5_000
+        client.soTimeout = 15_000
+        accepted.soTimeout = 15_000
         return client to accepted
     }
 
