@@ -24,6 +24,7 @@ import com.aethersync.app.model.SessionPhase
 import com.aethersync.app.model.SessionRole
 import com.aethersync.app.model.SessionUiState
 import com.aethersync.app.model.TransferSession
+import com.aethersync.app.network.HotspotManager
 import com.aethersync.app.network.LocalNetworkManager
 import com.aethersync.app.protocol.ControlMessage
 import com.aethersync.app.protocol.FailureThrottle
@@ -53,6 +54,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeout
 import java.net.Socket
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 
@@ -103,6 +105,11 @@ object SessionManager : PeerLink.Listener {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var network: LocalNetworkManager
+    private var hotspot: HotspotManager? = null
+    /** Which temporary network the host is currently using. */
+    @Volatile private var hostingViaHotspot: Boolean = false
+    /** Invalidates late hotspot/P2P callbacks when hosting is stopped. */
+    private val hostAttempt = AtomicLong(0L)
 
     // ---- pairing / link bookkeeping (only touched from [scope] or UI calls)
     @Volatile private var currentCode: String? = null
@@ -146,6 +153,7 @@ object SessionManager : PeerLink.Listener {
         appContext = context.applicationContext
         network = LocalNetworkManager(appContext)
         network.register()
+        hotspot = HotspotManager(appContext)
 
         val prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val saved = prefs.getString(KEY_DEVICE_NAME, null)
@@ -183,6 +191,12 @@ object SessionManager : PeerLink.Listener {
         _state.update { it.copy(phase = phase, role = role ?: it.role) }
     }
 
+    private fun isCurrentHostAttempt(attempt: Long): Boolean =
+        hostAttempt.get() == attempt && _state.value.role == SessionRole.HOST
+
+    private fun isHostingAttempt(attempt: Long): Boolean =
+        isCurrentHostAttempt(attempt) && _state.value.phase == SessionPhase.HOSTING
+
     fun setError(message: String) {
         _state.update { it.copy(error = message) }
     }
@@ -194,8 +208,9 @@ object SessionManager : PeerLink.Listener {
     // ------------------------------------------------------------------ hosting
 
     /**
-     * Host role: issue a short-lived one-time code, create the Wi-Fi Direct
-     * group, start the TCP server and begin discovery so the guest can see us.
+     * Host role: issue a short-lived one-time code and start the TCP server.
+     * A local-only hotspot is primary so the existing QR can carry its SSID
+     * and passphrase. Wi-Fi Direct remains the automatic fallback.
      * Runtime permissions must already be granted by the caller.
      */
     fun startHost() {
@@ -204,16 +219,84 @@ object SessionManager : PeerLink.Listener {
             return
         }
         if (!ensureWifiOn()) return
+        val attempt = hostAttempt.incrementAndGet()
+        hotspot?.close()
+        hostingViaHotspot = false
         joinToken = null
         issuePairingCode()
-        _state.update { it.copy(groupSsid = null, groupPassphrase = null, groupCredsFailed = false) }
+        stopDiscoveryLoop()
+        _state.update {
+            it.copy(
+                groupSsid = null,
+                groupPassphrase = null,
+                groupCredsFailed = false,
+                error = null,
+                joinStep = "Starting local hotspot…"
+            )
+        }
         setPhase(SessionPhase.HOSTING, SessionRole.HOST)
         network.startServer(
             port = Protocol.DEFAULT_PORT,
             onConnection = { socket -> handleIncomingSocket(socket) },
-            onError = { e -> setError("Pairing server error: ${e.message}") }
+            onError = { e ->
+                if (isCurrentHostAttempt(attempt) &&
+                    _state.value.phase == SessionPhase.HOSTING
+                ) {
+                    val message = "Pairing server error: ${e.message}"
+                    Log.e(TAG, message)
+                    teardownToIdle()
+                    setError(message)
+                }
+            }
         )
-        network.createGroup { ok, why -> createGroupHandlingStale(ok, why, retriesLeft = 1) }
+
+        val hs = hotspot ?: run {
+            // This should not happen after init, but keep a working fallback.
+            startHostViaWifiDirect(attempt)
+            return
+        }
+        hs.start { creds ->
+            scope.launch {
+                if (!isCurrentHostAttempt(attempt)) return@launch
+                if (creds != null) {
+                    hostingViaHotspot = true
+                    _state.update { s ->
+                        s.copy(
+                            groupSsid = creds.ssid,
+                            groupPassphrase = creds.passphrase,
+                            groupCredsFailed = false,
+                            error = null
+                        )
+                    }
+                    Log.i(TAG, "Hosting via local-only hotspot ssid=${creds.ssid}")
+                    // Do not run P2P discovery on the SoftAP radio. If the
+                    // hotspot cannot supply credentials, the fallback below
+                    // starts discovery for code-only/classic joining.
+                } else {
+                    Log.w(TAG, "Hotspot failed — falling back to Wi-Fi Direct")
+                    if (isHostingAttempt(attempt)) startHostViaWifiDirect(attempt)
+                }
+            }
+        }
+    }
+
+    /** Existing Wi-Fi Direct host path, used when the hotspot is unavailable. */
+    private fun startHostViaWifiDirect(attempt: Long) {
+        if (!isHostingAttempt(attempt)) return
+        hostingViaHotspot = false
+        _state.update {
+            it.copy(
+                groupSsid = null,
+                groupPassphrase = null,
+                groupCredsFailed = false,
+                error = null
+            )
+        }
+        network.createGroup { ok, why ->
+            if (isCurrentHostAttempt(attempt)) {
+                createGroupHandlingStale(ok, why, retriesLeft = 1, attempt = attempt)
+            }
+        }
         startDiscoveryLoop()
     }
 
@@ -221,22 +304,34 @@ object SessionManager : PeerLink.Listener {
      * A leftover group from an earlier session can make createGroup fail
      * with BUSY — remove it once and retry before giving up.
      */
-    private fun createGroupHandlingStale(ok: Boolean, why: String?, retriesLeft: Int) {
+    private fun createGroupHandlingStale(
+        ok: Boolean,
+        why: String?,
+        retriesLeft: Int,
+        attempt: Long
+    ) {
+        if (!isCurrentHostAttempt(attempt)) return
         if (ok) {
-            publishGroupCredentials()
+            publishGroupCredentials(attempt)
             return
         }
         if (retriesLeft > 0) {
             network.removeGroup {
+                if (!isCurrentHostAttempt(attempt)) return@removeGroup
                 network.createGroup { ok2, why2 ->
-                    createGroupHandlingStale(ok2, why2, retriesLeft - 1)
+                    if (isCurrentHostAttempt(attempt)) {
+                        createGroupHandlingStale(ok2, why2, retriesLeft - 1, attempt)
+                    }
                 }
             }
             return
         }
         Log.w(TAG, "createGroup failed permanently: $why")
-        setError(why ?: "Could not start a Wi-Fi Direct group. Toggle Wi-Fi and try again.")
+        if (!isHostingAttempt(attempt)) return
+        val message = why ?: "Could not start a Wi-Fi Direct group. Toggle Wi-Fi and try again."
         teardownToIdle()
+        // teardown resets the UI state; restore the actionable error.
+        setError(message)
     }
 
     /**
@@ -246,10 +341,12 @@ object SessionManager : PeerLink.Listener {
      * QR stays code-only and the guest falls back to the classic
      * Wi-Fi Direct invitation flow.
      */
-    private fun publishGroupCredentials() {
+    private fun publishGroupCredentials(attempt: Long) {
         scope.launch {
             repeat(10) {
+                if (!isCurrentHostAttempt(attempt)) return@launch
                 val group = network.requestGroupInfo()
+                if (!isCurrentHostAttempt(attempt)) return@launch
                 val ssid = group?.networkName
                 val psk = group?.passphrase
                 if (!ssid.isNullOrEmpty() && !psk.isNullOrEmpty()) {
@@ -262,7 +359,9 @@ object SessionManager : PeerLink.Listener {
             }
             // OEM would not hand over the credentials: tell the host screen
             // so it can stop waiting and warn that auto-join is unavailable.
-            _state.update { it.copy(groupCredsFailed = true) }
+            if (isCurrentHostAttempt(attempt)) {
+                _state.update { it.copy(groupCredsFailed = true) }
+            }
         }
     }
 
@@ -281,8 +380,8 @@ object SessionManager : PeerLink.Listener {
 
     fun stopHosting() {
         if (_state.value.phase != SessionPhase.HOSTING) return
-        network.stopServer()
-        network.removeGroup()
+        // teardownToIdle invalidates callbacks and closes the hotspot
+        // reservation as well as the TCP/P2P endpoints.
         teardownToIdle()
     }
 
@@ -351,7 +450,7 @@ object SessionManager : PeerLink.Listener {
             setJoinStep("Approve the \"Connect\" prompt to join ${ssid}…")
             boundNetwork = joinViaSpecifier(ssid, psk, SPECIFIER_TIMEOUT_MS)
             if (boundNetwork != null) {
-                associated = awaitWifiConnection(ssid, POST_SPECIFIER_WAIT_MS)
+                associated = awaitWifiConnection(ssid, POST_SPECIFIER_WAIT_MS, boundNetwork)
             }
         }
 
@@ -405,12 +504,20 @@ object SessionManager : PeerLink.Listener {
         }
         add(preferred)
         add(gatewayAddress(boundNetwork))
+        // SoftAP and Wi-Fi Direct use different conventional gateways. Try
+        // both before unrelated gateways so a home router cannot win the
+        // first attempt merely by being the active network.
+        add(
+            runCatching {
+                java.net.InetAddress.getByName(HotspotManager.HOTSPOT_GO_FALLBACK)
+            }.getOrNull()
+        )
+        add(runCatching { java.net.InetAddress.getByName(GO_FALLBACK_ADDRESS) }.getOrNull())
         if (boundNetwork == null) {
-            // Unbound (classic path): any known gateway may be the host,
-            // plus the fixed group-owner address.
+            // Unbound (classic path): any known gateway may be the host.
             allGateways().forEach { add(it) }
         }
-        add(runCatching { java.net.InetAddress.getByName(GO_FALLBACK_ADDRESS) }.getOrNull())
+        Log.i(TAG, "dial candidates: ${candidates.keys.joinToString()}")
         if (candidates.isEmpty()) return null
 
         repeat(DIAL_ROUNDS) { round ->
@@ -673,22 +780,82 @@ object SessionManager : PeerLink.Listener {
         }
     }
 
-    /** Polls until we are associated with [ssid] AND hold a DHCP address. */
-    @Suppress("DEPRECATION") // connectionInfo/ipAddress are the portable way here
-    private suspend fun awaitWifiConnection(ssid: String, timeoutMs: Long): Boolean {
+    /**
+     * Polls until we are associated with [ssid] AND hold a DHCP address.
+     * Android 12+ can report UNKNOWN_SSID even while associated, so the
+     * primary signal is the active (or explicitly bound) network's Wi-Fi
+     * transport and link addresses. connectionInfo remains a legacy fallback.
+     */
+    @Suppress("DEPRECATION") // connectionInfo/ipAddress are legacy fallbacks
+    private suspend fun awaitWifiConnection(
+        ssid: String,
+        timeoutMs: Long,
+        boundNetwork: Network? = null
+    ): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMs
-        val quoted = "\"$ssid\""
+        val cm = context.getSystemService(ConnectivityManager::class.java) ?: return false
+        val want = ssid.trim().removeSurrounding("\"")
+
         while (System.currentTimeMillis() < deadline) {
+            val reported = try {
+                wifiManager.connectionInfo?.ssid
+            } catch (e: Exception) {
+                null
+            }
+            val normalizedReported = reported?.trim()?.removeSurrounding("\"")
+            val reportedUnknown = normalizedReported.isNullOrEmpty() ||
+                normalizedReported == WifiManager.UNKNOWN_SSID
+            val reportedMatches = reportedUnknown ||
+                normalizedReported?.equals(want, ignoreCase = true) == true ||
+                normalizedReported?.contains(want, ignoreCase = true) == true
+
+            try {
+                // A specifier callback owns an exact Network. Prefer it over
+                // the system active network, which can still be the home Wi-Fi.
+                val target = boundNetwork ?: cm.activeNetwork
+                if (target != null) {
+                    val caps = cm.getNetworkCapabilities(target)
+                    val lp = cm.getLinkProperties(target)
+                    val hasWifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+                    val hasIpv4 = lp?.linkAddresses?.any {
+                        val address = it.address
+                        address is java.net.Inet4Address && !address.isLoopbackAddress
+                    } == true
+                    // For a bound network the callback is authoritative; an
+                    // stale/unknown connectionInfo SSID must not reject it.
+                    if (hasWifi && hasIpv4 && (boundNetwork != null || reportedMatches)) {
+                        Log.i(
+                            TAG,
+                            "awaitWifiConnection: associated network=$target reportedSsid=$reported"
+                        )
+                        return true
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "awaitWifiConnection network check: ${e.message}")
+            }
+
+            // Legacy fallback for API 26–29 and devices that still expose
+            // both the SSID and IPv4 through WifiManager.
             try {
                 val info = wifiManager.connectionInfo
-                if (info != null && info.ssid == quoted && info.ipAddress != 0) return true
+                val sid = info?.ssid?.trim()?.removeSurrounding("\"")
+                if (!sid.isNullOrEmpty() &&
+                    sid != WifiManager.UNKNOWN_SSID &&
+                    (sid.equals(want, ignoreCase = true) ||
+                        sid.contains(want, ignoreCase = true)) &&
+                    info.ipAddress != 0
+                ) {
+                    return true
+                }
             } catch (e: Exception) {
                 // permission quirks mid-poll — keep trying until the deadline
             }
-            delay(400)
+            delay(300)
         }
         return false
     }
+
 
     /**
      * The address of whoever hands out IPs on [network] (or on the active
@@ -977,7 +1144,8 @@ object SessionManager : PeerLink.Listener {
                 _state.value.role == SessionRole.HOST
             ) {
                 setPhase(SessionPhase.HOSTING, SessionRole.HOST)
-                startDiscoveryLoop()
+                // SoftAP and P2P discovery compete for the Wi-Fi radio.
+                if (!hostingViaHotspot) startDiscoveryLoop()
             }
             throw e
         }
@@ -1168,6 +1336,11 @@ object SessionManager : PeerLink.Listener {
     }
 
     private fun teardownToIdle() {
+        // Invalidate first: a late hotspot/P2P callback must not recreate
+        // state or a reservation after this teardown.
+        hostAttempt.incrementAndGet()
+        hotspot?.close()
+        hostingViaHotspot = false
         coordinator?.close()
         coordinator = null
         ChatManager.detach()
@@ -1245,6 +1418,12 @@ object SessionManager : PeerLink.Listener {
             }
             line("group.ssid", s.groupSsid ?: "-")
             line("group.credsFailed", s.groupCredsFailed)
+            line(
+                "host.transport",
+                if (hostingViaHotspot) "local-hotspot"
+                else if (s.role == SessionRole.HOST) "wifi-direct" else "-"
+            )
+            line("host.hotspotActive", hotspot?.isActive() == true)
             line("pairingCode", currentCode ?: "-")
             line("joinTokenHeld", joinToken != null)
             val link = activeLink.get()
